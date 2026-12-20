@@ -1,9 +1,11 @@
 #include "AI/MultiTrackPanSolver.h"
 #include "AI/LoudnessGuidance.h"
 #include "AI/DynamicMasking.h"
+#include "AI/InstrumentClassifier.h"
 #include "AI/AnalysisCoverage.h"
 #include "AI/DirectiveTargetLimits.h"
 #include "AI/LoopAnalysisGate.h"
+#include "AI/SectionTimeline.h"
 #include "DSP/CompressorMeter.h"
 #include "DSP/StandaloneTransport.h"
 #include "DSP/StandaloneSourceExchange.h"
@@ -23,6 +25,97 @@ int main()
             std::cerr << "FAIL: " << message << '\n';
         return condition;
     };
+
+    {
+        AudioFeatures voice;
+        voice.isActive = true;
+        voice.rmsDb = -18.0f;
+        voice.bandEnergies = { 0.01f, 0.04f, 0.16f, 0.30f, 0.28f, 0.15f, 0.05f, 0.01f };
+        voice.centroidNorm = 0.50f;
+        voice.flatness = 0.14f;
+        voice.transientRatio = 0.24f;
+        voice.stereoCorrelation = 0.94f;
+        InstrumentClassifier classifier;
+        const auto audioOnly = classifier.classify(voice);
+        const auto namedVoice = classifier.classify(voice, "Lead_Vocal 1");
+        const auto conflictingName = classifier.classify(voice, "Kick 1");
+        if (!require(namedVoice.role == InstrumentRole::VocalLead
+                     && namedVoice.confidence >= audioOnly.confidence
+                     && conflictingName.role == audioOnly.role
+                     && InstrumentClassifier::roleHintFromTrackName("vox_main") == static_cast<int>(InstrumentRole::VocalLead)
+                     && InstrumentClassifier::roleHintFromTrackName("kick+bass") == -1
+                     && InstrumentClassifier::roleHintFromTrackName("track 12") == -1,
+                     "track names must weakly guide role classification without overriding clear audio evidence"))
+            return 1;
+    }
+
+    {
+        SectionTrim start, target;
+        target.eq6Db = { -6.0f, -3.0f, 1.0f, 2.0f, 4.0f, 6.0f };
+        target.gainTrimDb = -4.0f;
+        target.depthTrim = 0.5f;
+        target.widthTrim = -0.5f;
+        target.panTrim = 0.25f;
+        target.compThreshTrimDb = -6.0f;
+        target.tailScale = 1.4f;
+        auto whole = start, chunks = start;
+        advanceSectionTrim(whole, target, 1.0f - std::exp(-1.0f));
+        for (int i = 0; i < 10; ++i)
+            advanceSectionTrim(chunks, target, 1.0f - std::exp(-0.1f));
+        bool matches = true;
+        for (size_t i = 0; i < whole.eq6Db.size(); ++i)
+            matches = matches && std::abs(whole.eq6Db[i] - chunks.eq6Db[i]) < 0.00001f;
+        matches = matches && std::abs(whole.gainTrimDb - chunks.gainTrimDb) < 0.00001f
+            && std::abs(whole.depthTrim - chunks.depthTrim) < 0.00001f
+            && std::abs(whole.widthTrim - chunks.widthTrim) < 0.00001f
+            && std::abs(whole.panTrim - chunks.panTrim) < 0.00001f
+            && std::abs(whole.compThreshTrimDb - chunks.compThreshTrimDb) < 0.00001f
+            && std::abs(whole.tailScale - chunks.tailScale) < 0.00001f;
+        if (!require(matches && advanceSectionTrim(chunks, target, 1.0f) == 0.0f,
+                     "section trim blending must cover every target and be independent of time subdivision"))
+            return 1;
+    }
+
+    {
+        SectionTargetBase base;
+        base.eq = { 8.0f, -8.0f, 1.0f, 0.0f, 0.0f, 0.0f };
+        base.userEq = { -2.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+        base.compressorThreshold = -30.0f;
+        base.width = 1.6f;
+        base.depth = 0.1f;
+        base.gainDb = 9.5f;
+        base.vocalRiderDb = -1.0f;
+        base.delayMix = 0.4f;
+        base.reverbMix = 0.2f;
+        SectionTrim trim;
+        trim.eq6Db = { 4.0f, -4.0f, 2.0f, 0.0f, 0.0f, 0.0f };
+        trim.compThreshTrimDb = -6.0f;
+        trim.widthTrim = 0.5f;
+        trim.depthTrim = -0.5f;
+        trim.gainTrimDb = 3.0f;
+        trim.tailScale = 1.4f;
+        const auto active = calculateSectionTargets(base, trim, true);
+        const auto inactive = calculateSectionTargets(base, trim, false);
+        if (!require(active.eq[0] == 9.0f && active.eq[1] == -9.0f && active.eq[2] == 3.0f
+                     && active.compressorThreshold == -34.0f && active.width == 1.75f
+                     && active.depth == 0.0f && active.gainDb == 9.5f
+                     && active.delayMix == 0.45f && std::abs(active.reverbMix - 0.28f) < 0.00001f
+                     && inactive.eq[0] == 6.0f && inactive.eq[1] == -6.0f
+                     && inactive.compressorThreshold == -30.0f && inactive.width == 1.6f
+                     && inactive.depth == 0.1f && inactive.gainDb == 8.5f
+                     && inactive.delayMix == 0.4f && inactive.reverbMix == 0.2f,
+                     "section targets must apply all trims and preserve inactive base values"))
+            return 1;
+        base.showPreMix = true;
+        base.preMatchGainDb = -4.0f;
+        if (!require(calculateSectionTargets(base, trim, true).gainDb == -4.0f,
+                     "pre-mix matching must override section gain"))
+            return 1;
+        base.master = true;
+        if (!require(calculateSectionTargets(base, trim, true).gainDb == 8.5f,
+                     "section gain and pre-mix matching must not override master gain"))
+            return 1;
+    }
 
     if (!require(classifySectionCoverage(100, 0) == SectionCoverage::NotObserved
                  && classifySectionCoverage(100, 49) == SectionCoverage::Limited
@@ -295,6 +388,54 @@ int main()
     backing.currentPan = 0.2f;
 
     MultiTrackPanSolver solver;
+    {
+        SolverSettings gainSettings;
+        gainSettings.mixHeadroomEnabled = false;
+        gainSettings.sectionStats.resize(2);
+        for (auto& stats : gainSettings.sectionStats)
+            stats.activeFrames = 100;
+        const auto withoutLoudness = solver.computeMasterMixDirectives({ lead, backing }, gainSettings);
+        for (auto& stats : gainSettings.sectionStats)
+            stats.integratedLufs = -30.0f;
+        const auto sharedLoudnessShift = solver.computeMasterMixDirectives({ lead, backing }, gainSettings);
+        if (!require(withoutLoudness.size() == 2 && sharedLoudnessShift.size() == 2
+                     && std::abs(withoutLoudness[0].assignedGainDb - sharedLoudnessShift[0].assignedGainDb) < 0.0001f
+                     && std::abs(withoutLoudness[1].assignedGainDb - sharedLoudnessShift[1].assignedGainDb) < 0.0001f,
+                     "a common loudness offset must not bias all track gain targets"))
+            return 1;
+        gainSettings.sectionStats[1].integratedLufs = -18.0f;
+        const auto differentLoudness = solver.computeMasterMixDirectives({ lead, backing }, gainSettings);
+        if (!require(differentLoudness[1].assignedGainDb < sharedLoudnessShift[1].assignedGainDb,
+                     "a louder overlapping track should receive a lower relative gain target"))
+            return 1;
+        for (auto& stats : gainSettings.sectionStats)
+            stats.activeFrames = 74;
+        const auto shortEvidence = solver.computeMasterMixDirectives({ lead, backing }, gainSettings);
+        for (auto& stats : gainSettings.sectionStats)
+            stats.integratedLufs = -70.0f;
+        const auto missingEvidence = solver.computeMasterMixDirectives({ lead, backing }, gainSettings);
+        if (!require(std::abs(shortEvidence[0].assignedGainDb - missingEvidence[0].assignedGainDb) < 0.0001f
+                     && std::abs(shortEvidence[1].assignedGainDb - missingEvidence[1].assignedGainDb) < 0.0001f,
+                     "short or unavailable loudness evidence must not steer track gain"))
+            return 1;
+        for (auto& stats : gainSettings.sectionStats)
+            stats.activeFrames = 100;
+        const auto unavailable = solver.computeMasterMixDirectives({ lead, backing }, gainSettings);
+        gainSettings.sectionStats[1].integratedLufs = std::numeric_limits<float>::quiet_NaN();
+        const auto invalid = solver.computeMasterMixDirectives({ lead, backing }, gainSettings);
+        if (!require(std::abs(unavailable[0].assignedGainDb - invalid[0].assignedGainDb) < 0.0001f
+                     && std::abs(unavailable[1].assignedGainDb - invalid[1].assignedGainDb) < 0.0001f,
+                     "invalid loudness evidence must use the level fallback"))
+            return 1;
+        gainSettings.sectionStats[1].integratedLufs = -35.0f;
+        const auto bounded = solver.computeMasterMixDirectives({ lead, backing }, gainSettings);
+        gainSettings.sectionStats[1].integratedLufs = -50.0f;
+        const auto extreme = solver.computeMasterMixDirectives({ lead, backing }, gainSettings);
+        if (!require(std::abs(bounded[0].assignedGainDb - extreme[0].assignedGainDb) < 0.0001f
+                     && std::abs(bounded[1].assignedGainDb - extreme[1].assignedGainDb) < 0.0001f,
+                     "extreme loudness offsets must have a bounded effect on gain"))
+            return 1;
+    }
     SolverSettings settings;
     settings.dynamicAutoMixMode = true;
     settings.sectionStats.resize(2);
@@ -323,6 +464,16 @@ int main()
                  && std::abs(combineDynamicMaskingDb(-3.0f, -2.0f, 1.0f) + 3.0f) < 1e-5f
                  && std::abs(combineDynamicMaskingDb(-3.0f, -2.0f, 2.0f) + 3.0f) < 1e-5f,
                  "masking cuts must follow activity while independent tonal cuts remain"))
+        return 1;
+    std::array<float, kNumBands24> isolatedMaskBand {};
+    isolatedMaskBand[10] = 1.0f;
+    isolatedMaskBand[11] = std::numeric_limits<float>::quiet_NaN();
+    if (!require(std::abs(spreadMaskingOverlap(isolatedMaskBand, 10) - 0.8f) < 1e-5f
+                 && std::abs(spreadMaskingOverlap(isolatedMaskBand, 9) - 0.1f) < 1e-5f
+                 && std::abs(spreadMaskingOverlap(isolatedMaskBand, 8)) < 1e-5f
+                 && std::abs(spreadMaskingOverlap(isolatedMaskBand, kNumBands24) - 0.0f) < 1e-5f
+                 && std::isfinite(spreadMaskingOverlap(isolatedMaskBand, 10)),
+                 "24-band masking must spread to adjacent bands and ignore invalid input"))
         return 1;
     if (!require(std::abs(combineDynamicMaskingDb(-1.0f, -2.0f, 0.0f) - 1.0f) < 1e-5f,
                  "independent tonal boosts must remain when masking stops"))
@@ -545,6 +696,14 @@ int main()
     if (!require(overlap.unmask24Db[18] < noOverlap.unmask24Db[18],
                  "simultaneous spectral overlap must influence surgical unmasking"))
         return 1;
+    for (auto& pairOverlap : settings.concurrentBandOverlap)
+        pairOverlap.fill(0.0f);
+    settings.concurrentBandOverlap[1][17] = 0.8f;
+    settings.concurrentBandOverlap[2][17] = 0.8f;
+    const auto adjacentOverlap = solver.solve({ lead, backing }, backing.instanceId, settings);
+    if (!require(adjacentOverlap.unmask24Db[18] < noOverlap.unmask24Db[18],
+                 "adjacent-band overlap must influence neighboring surgical unmasking"))
+        return 1;
 
     MixBusIPC bus;
     MixBusIPC receiver;
@@ -604,6 +763,217 @@ int main()
         receiver.unregisterInstance(target.instanceId);
     }
 
+    {
+        MixTrackSnapshot first, second, blocked;
+        first.instanceId = 0x7f184dc641ULL;
+        second.instanceId = 0x7f184dc642ULL;
+        blocked.instanceId = 0x7f184dc643ULL;
+        uint32_t epochA = 0, epochB = 0, epochC = 0, autoFix = 0, proposalEpoch = 0, historyEpoch = 0;
+        MasterConductorState a, b, c;
+        receiver.syncAndSnapshot(first, false, false, epochA, autoFix, a);
+        receiver.syncAndSnapshot(second, false, false, epochB, autoFix, b);
+        receiver.syncAndSnapshot(blocked, false, false, epochC, autoFix, c);
+        SharedTrackDirective da, db, dc;
+        da.valid = db.valid = dc.valid = 1;
+        da.targetInstanceId = first.instanceId;
+        db.targetInstanceId = second.instanceId;
+        dc.targetInstanceId = blocked.instanceId;
+        ProposalHistoryDeliverySnapshot delivery;
+        if (!require(bus.publishPerTrackDirectives({ da, db, dc }, false, &proposalEpoch)
+                     && !bus.broadcastProposalHistory(proposalEpoch, false)
+                     && receiver.acknowledgeDirective(proposalEpoch, first.instanceId, DirectiveReceipt::Accepted)
+                     && receiver.acknowledgeDirective(proposalEpoch, second.instanceId, DirectiveReceipt::AcceptedWithProtections)
+                     && receiver.acknowledgeDirective(proposalEpoch, blocked.instanceId, DirectiveReceipt::Blocked)
+                     && bus.broadcastProposalHistory(proposalEpoch, false, &historyEpoch)
+                     && bus.snapshotProposalHistoryDelivery(delivery) && !delivery.redo
+                     && delivery.directiveEpoch == proposalEpoch && delivery.receipts.size() == 2
+                     && !bus.broadcastProposalHistory(proposalEpoch, true),
+                     "proposal history must await directive receipts and target only accepting tracks"))
+            return 1;
+        receiver.syncAndSnapshot(first, false, false, epochA, autoFix, a);
+        receiver.syncAndSnapshot(blocked, false, false, epochC, autoFix, c);
+        const uint32_t undoHistoryEpoch = historyEpoch;
+        if (!require(a.proposalHistoryTargeted && a.proposalHistoryEpoch == historyEpoch
+                     && a.proposalHistoryDirectiveEpoch == proposalEpoch && !a.proposalHistoryRedo
+                     && !c.proposalHistoryTargeted
+                     && receiver.acknowledgeProposalHistory(historyEpoch, first.instanceId, ProposalHistoryReceipt::Restored)
+                     && receiver.acknowledgeProposalHistory(historyEpoch, second.instanceId, ProposalHistoryReceipt::Changed)
+                     && bus.broadcastProposalHistory(proposalEpoch, true, &historyEpoch)
+                     && bus.snapshotProposalHistoryDelivery(delivery) && delivery.redo
+                     && delivery.receipts.size() == 1 && delivery.receipts[0].targetInstanceId == first.instanceId,
+                     "proposal redo must target only tracks that restored the proposal undo"))
+            return 1;
+        if (!require(receiver.acknowledgeProposalHistory(undoHistoryEpoch, first.instanceId, ProposalHistoryReceipt::Changed)
+                     && bus.snapshotProposalHistoryDelivery(delivery)
+                     && delivery.receipts[0].result == ProposalHistoryReceipt::Pending,
+                     "stale proposal history receipts must not alter a newer operation"))
+            return 1;
+        if (!require(receiver.acknowledgeProposalHistory(historyEpoch, first.instanceId, ProposalHistoryReceipt::Restored)
+                     && bus.broadcastProposalHistory(proposalEpoch, false, &historyEpoch)
+                     && bus.snapshotProposalHistoryDelivery(delivery) && !delivery.redo
+                     && delivery.receipts.size() == 1
+                     && receiver.acknowledgeProposalHistory(historyEpoch, first.instanceId, ProposalHistoryReceipt::Restored),
+                     "proposal undo and redo must alternate for successfully restored tracks"))
+            return 1;
+        uint32_t partialProposal = 0, partialHistory = 0;
+        DirectiveDeliverySnapshot directiveDelivery;
+        if (!require(bus.publishPerTrackDirectives({ da, db }, false, &partialProposal)
+                     && receiver.acknowledgeDirective(partialProposal, first.instanceId, DirectiveReceipt::Accepted)
+                     && !receiver.acknowledgeDirective(partialProposal, second.instanceId, DirectiveReceipt::Unconfirmed)
+                     && !bus.stopWaitingForDirectiveDelivery(partialProposal + 1)
+                     && !bus.broadcastProposalHistory(partialProposal, false),
+                     "only the sender may stop pending delivery for the matching proposal"))
+            return 1;
+        receiver.syncAndSnapshot(second, false, false, epochB, autoFix, b);
+        if (!require(b.myDirective.valid != 0
+                     && bus.stopWaitingForDirectiveDelivery(partialProposal)
+                     && !bus.stopWaitingForDirectiveDelivery(partialProposal)
+                     && receiver.acknowledgeDirective(partialProposal, second.instanceId, DirectiveReceipt::Accepted)
+                     && bus.snapshotDirectiveDelivery(directiveDelivery)
+                     && directiveDelivery.receipts.size() == 2
+                     && directiveDelivery.receipts[0].result == DirectiveReceipt::Accepted
+                     && directiveDelivery.receipts[1].result == DirectiveReceipt::Unconfirmed,
+                     "stopped delivery must preserve confirmed receipts and ignore in-flight replies"))
+            return 1;
+        receiver.syncAndSnapshot(second, false, false, epochB, autoFix, b);
+        if (!require(b.myDirective.valid == 0
+                     && bus.broadcastProposalHistory(partialProposal, false, &partialHistory)
+                     && bus.snapshotProposalHistoryDelivery(delivery)
+                     && delivery.receipts.size() == 1
+                     && delivery.receipts[0].targetInstanceId == first.instanceId
+                     && receiver.acknowledgeProposalHistory(partialHistory, first.instanceId, ProposalHistoryReceipt::Restored),
+                     "withdrawn deliveries must not be redelivered or included in proposal undo"))
+            return 1;
+        uint32_t waitingProposal = 0, waitingHistory = 0, redoHistory = 0;
+        if (!require(bus.publishPerTrackDirectives({ da, db }, false, &waitingProposal)
+                     && receiver.acknowledgeDirective(waitingProposal, first.instanceId, DirectiveReceipt::Accepted)
+                     && receiver.acknowledgeDirective(waitingProposal, second.instanceId, DirectiveReceipt::Accepted)
+                     && bus.broadcastProposalHistory(waitingProposal, false, &waitingHistory)
+                     && !receiver.acknowledgeProposalHistory(waitingHistory, second.instanceId, ProposalHistoryReceipt::Unconfirmed)
+                     && receiver.acknowledgeProposalHistory(waitingHistory, first.instanceId, ProposalHistoryReceipt::Restored)
+                     && !bus.stopWaitingForProposalHistory(waitingHistory + 1)
+                     && bus.stopWaitingForProposalHistory(waitingHistory)
+                     && !bus.stopWaitingForProposalHistory(waitingHistory)
+                     && receiver.acknowledgeProposalHistory(waitingHistory, second.instanceId, ProposalHistoryReceipt::Restored)
+                     && bus.snapshotProposalHistoryDelivery(delivery)
+                     && delivery.receipts.size() == 2
+                     && delivery.receipts[0].result == ProposalHistoryReceipt::Restored
+                     && delivery.receipts[1].result == ProposalHistoryReceipt::Unconfirmed,
+                     "stopping the wait must preserve confirmed receipts and report late replies as unconfirmed"))
+            return 1;
+        receiver.syncAndSnapshot(second, false, false, epochB, autoFix, b);
+        if (!require(!b.proposalHistoryTargeted
+                     && bus.broadcastProposalHistory(waitingProposal, true, &redoHistory)
+                     && bus.snapshotProposalHistoryDelivery(delivery)
+                     && delivery.receipts.size() == 1
+                     && delivery.receipts[0].targetInstanceId == first.instanceId,
+                     "a subsequent redo must target only confirmed restores"))
+            return 1;
+        uint32_t newerEpoch = 0;
+        if (!require(bus.publishPerTrackDirectives({ da }, false, &newerEpoch)
+                     && !bus.broadcastProposalHistory(proposalEpoch, true),
+                     "superseded proposals must not be sent for restore"))
+            return 1;
+        receiver.unregisterInstance(first.instanceId);
+        receiver.unregisterInstance(second.instanceId);
+        receiver.unregisterInstance(blocked.instanceId);
+    }
+
+    {
+        MixTrackSnapshot target;
+        target.instanceId = 0x7f184dc634ULL;
+        target.trackName = "History target";
+        uint32_t targetEpoch = 0, targetAutoFix = 0, undoEpoch = 0, historyEpoch = 0;
+        MasterConductorState targetState;
+        bool success = false;
+        receiver.syncAndSnapshot(target, false, false, targetEpoch, targetAutoFix, targetState, &success);
+        HistoryDeliverySnapshot delivery;
+        if (!require(success && bus.broadcastUndo(&undoEpoch, target.instanceId, &historyEpoch)
+                     && historyEpoch != 0 && bus.snapshotHistoryDelivery(delivery)
+                     && delivery.epoch == historyEpoch && !delivery.redo
+                     && delivery.receipts.size() == 1
+                     && delivery.receipts[0].targetInstanceId == target.instanceId
+                     && delivery.receipts[0].result == HistoryReceipt::Pending,
+                     "linked history delivery must capture pending observed instances"))
+            return 1;
+        receiver.syncAndSnapshot(target, false, false, targetEpoch, targetAutoFix, targetState, &success);
+        if (!require(success && targetState.historyTargeted && targetState.historyEpoch == historyEpoch
+                     && !targetState.historyRedo
+                     && receiver.acknowledgeHistory(historyEpoch, target.instanceId, HistoryReceipt::Restored)
+                     && bus.snapshotHistoryDelivery(delivery)
+                     && delivery.receipts[0].result == HistoryReceipt::Restored,
+                     "linked history responses must reach the sender"))
+            return 1;
+        MixBusIPC lateReceiver;
+        MixTrackSnapshot lateTarget;
+        lateTarget.instanceId = target.instanceId + 1;
+        uint32_t lateEpoch = 0, lateAutoFix = 0;
+        MasterConductorState lateState;
+        lateReceiver.syncAndSnapshot(lateTarget, false, false, lateEpoch, lateAutoFix, lateState, &success);
+        if (!require(success && !lateState.historyTargeted,
+                     "instances joining after a history command must not be targeted"))
+            return 1;
+        lateReceiver.unregisterInstance(lateTarget.instanceId);
+        uint32_t newerHistoryEpoch = 0;
+        if (!require(bus.broadcastRedo(nullptr, target.instanceId, &newerHistoryEpoch)
+                     && newerHistoryEpoch != historyEpoch
+                     && receiver.acknowledgeHistory(historyEpoch, target.instanceId, HistoryReceipt::NoSnapshot)
+                     && bus.snapshotHistoryDelivery(delivery) && delivery.redo
+                     && delivery.epoch == newerHistoryEpoch
+                     && delivery.receipts[0].result == HistoryReceipt::Pending,
+                     "a stale history response must not alter a newer command"))
+            return 1;
+        receiver.unregisterInstance(target.instanceId);
+        if (!require(bus.snapshotHistoryDelivery(delivery)
+                     && delivery.receipts.size() == 1
+                     && delivery.receipts[0].result == HistoryReceipt::Pending
+                     && std::find(delivery.liveInstances.begin(), delivery.liveInstances.end(), target.instanceId)
+                         == delivery.liveInstances.end(),
+                     "a missing history target must remain unconfirmed, not be reported restored"))
+            return 1;
+    }
+
+    {
+        MixTrackSnapshot target;
+        target.instanceId = 0x7f184dc699ULL;
+        target.trackName = "Timeline target";
+        uint32_t syncEpoch = 0, autoFix = 0, first = 0, second = 0;
+        MasterConductorState master;
+        bool success = false;
+        receiver.syncAndSnapshot(target, false, false, syncEpoch, autoFix, master, &success);
+        SectionTimeline timeline;
+        timeline.enabled = true;
+        timeline.count = 1;
+        timeline.sections[0] = { 0.0, 4.0, 0 };
+        SectionTimelineDeliverySnapshot delivery;
+        if (!require(success && bus.publishSectionTimeline(timeline, &first)
+                     && bus.snapshotSectionTimelineDelivery(delivery) && delivery.epoch == first
+                     && std::any_of(delivery.receipts.begin(), delivery.receipts.end(), [&target](const auto& r) {
+                            return r.targetInstanceId == target.instanceId && r.result == SectionTimelineReceipt::Pending;
+                        })
+                     && receiver.acknowledgeSectionTimeline(first, target.instanceId, SectionTimelineReceipt::Prepared)
+                     && bus.snapshotSectionTimelineDelivery(delivery)
+                     && std::any_of(delivery.receipts.begin(), delivery.receipts.end(), [&target](const auto& r) {
+                            return r.targetInstanceId == target.instanceId && r.result == SectionTimelineReceipt::Prepared;
+                        }), "timeline delivery must report observed preparation"))
+            return 1;
+        if (!require(bus.publishSectionTimeline(timeline, &second) && second != first
+                     && receiver.acknowledgeSectionTimeline(first, target.instanceId, SectionTimelineReceipt::Invalid)
+                     && bus.snapshotSectionTimelineDelivery(delivery)
+                     && std::any_of(delivery.receipts.begin(), delivery.receipts.end(), [&target](const auto& r) {
+                            return r.targetInstanceId == target.instanceId && r.result == SectionTimelineReceipt::Pending;
+                        }), "stale timeline receipt must not confirm a newer sync"))
+            return 1;
+        receiver.unregisterInstance(target.instanceId);
+        if (!require(bus.snapshotSectionTimelineDelivery(delivery)
+                     && std::find(delivery.liveInstances.begin(), delivery.liveInstances.end(), target.instanceId)
+                        == delivery.liveInstances.end()
+                     && std::any_of(delivery.receipts.begin(), delivery.receipts.end(), [&target](const auto& r) {
+                            return r.targetInstanceId == target.instanceId && r.result == SectionTimelineReceipt::Pending;
+                        }), "missing timeline targets must remain unconfirmed"))
+            return 1;
+    }
+
 #if defined(_WIN32)
     {
         const uint32_t scope = static_cast<uint32_t>(GetCurrentProcessId()) | 0x80000000u;
@@ -615,9 +985,23 @@ int main()
         bool initialSuccess = false;
         contended.syncAndSnapshot(track, false, false, initialEpoch, initialAutoFixEpoch,
                                   initialState, &initialSuccess);
-        const auto mutexName = "Local\\AIAutoPanVST_MixBus_Mutex_v37_PID_" + std::to_string(scope);
+        SectionTimeline originalTimeline;
+        originalTimeline.enabled = true;
+        originalTimeline.count = 1;
+        originalTimeline.sections[0] = { 0.0, 4.0, 0 };
+        const bool initialTimelineSuccess = contended.publishSectionTimeline(originalTimeline);
+        uint32_t initialHistoryEpoch = 0;
+        HistoryDeliverySnapshot initialDelivery;
+        const bool initialHistorySuccess = initialSuccess
+                         && contended.broadcastUndo(nullptr, track.instanceId, &initialHistoryEpoch)
+                         && contended.acknowledgeHistory(initialHistoryEpoch, track.instanceId, HistoryReceipt::Restored)
+                         && contended.snapshotHistoryDelivery(initialDelivery);
+        contended.syncAndSnapshot(track, false, false, initialEpoch, initialAutoFixEpoch,
+                                  initialState, &initialSuccess);
+        const auto mutexName = "Local\\AIAutoPanVST_MixBus_Mutex_v45_PID_" + std::to_string(scope);
         HANDLE mutex = OpenMutexA(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, mutexName.c_str());
-        if (!require(initialSuccess && mutex != nullptr, "IPC contention fixture must initialize"))
+        if (!require(initialSuccess && initialHistorySuccess && initialTimelineSuccess && mutex != nullptr,
+                     "IPC contention fixture must initialize"))
             return 1;
         const auto waitResult = WaitForSingleObject(mutex, 1000);
         if (!require(waitResult == WAIT_OBJECT_0, "test must acquire the shared mutex"))
@@ -625,12 +1009,18 @@ int main()
             CloseHandle(mutex);
             return 1;
         }
-        bool published = true, syncSucceeded = true;
+        bool published = true, syncSucceeded = true, undoSent = true, redoSent = true, timelineSent = true;
+        uint32_t failedActionEpoch = 123, failedHistoryEpoch = 456;
         std::thread blocked([&] {
             SharedTrackDirective pending;
             pending.targetInstanceId = track.instanceId;
             pending.valid = 1;
             published = contended.publishPerTrackDirectives({ pending }, true);
+            undoSent = contended.broadcastUndo(&failedActionEpoch, track.instanceId, &failedHistoryEpoch);
+            redoSent = contended.broadcastRedo(&failedActionEpoch, track.instanceId, &failedHistoryEpoch);
+            auto replacement = originalTimeline;
+            replacement.sections[0].scene = 1;
+            timelineSent = contended.publishSectionTimeline(replacement);
             uint32_t currentEpoch = initialEpoch, currentAutoFix = initialAutoFixEpoch;
             MasterConductorState state;
             contended.syncAndSnapshot(track, true, true, currentEpoch, currentAutoFix, state, &syncSucceeded);
@@ -642,11 +1032,21 @@ int main()
         MasterConductorState finalState;
         bool finalSuccess = false;
         contended.syncAndSnapshot(track, false, false, finalEpoch, finalAutoFixEpoch, finalState, &finalSuccess);
-        if (!require(!published && !syncSucceeded && contended.hasLockIssue()
+        HistoryDeliverySnapshot finalDelivery;
+        if (!require(!published && !syncSucceeded && !undoSent && !redoSent && !timelineSent && contended.hasLockIssue()
+                     && failedActionEpoch == 123 && failedHistoryEpoch == 456
                      && finalSuccess && finalEpoch == initialEpoch
                      && finalAutoFixEpoch == initialAutoFixEpoch
                      && finalState.directiveEpoch == initialState.directiveEpoch
-                     && finalState.autoMixAbEpoch == initialState.autoMixAbEpoch,
+                     && finalState.undoEpoch == initialState.undoEpoch
+                     && finalState.redoEpoch == initialState.redoEpoch
+                     && finalState.sectionTimelineEpoch == initialState.sectionTimelineEpoch
+                     && finalState.sectionTimeline.sections[0].scene == 0
+                     && finalState.autoMixAbEpoch == initialState.autoMixAbEpoch
+                     && contended.snapshotHistoryDelivery(finalDelivery)
+                     && finalDelivery.epoch == initialDelivery.epoch
+                     && finalDelivery.receipts.size() == 1
+                     && finalDelivery.receipts[0].result == HistoryReceipt::Restored,
                      "a timed-out IPC lock must not mutate shared state or report success"))
             return 1;
         SharedTrackDirective retry;
@@ -669,7 +1069,7 @@ int main()
     {
         const uint32_t scope = static_cast<uint32_t>(GetCurrentProcessId()) | 0x40000000u;
         MixBusIPC first(scope), second(scope);
-        const auto mutexName = "Local\\AIAutoPanVST_MixBus_Mutex_v37_PID_" + std::to_string(scope);
+        const auto mutexName = "Local\\AIAutoPanVST_MixBus_Mutex_v45_PID_" + std::to_string(scope);
         HANDLE mutex = OpenMutexA(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, mutexName.c_str());
         if (!require(mutex != nullptr, "abandoned-mutex fixture must initialize"))
             return 1;

@@ -14,6 +14,12 @@
 namespace aiautopan
 {
 
+struct RenderAnalysisRange
+{
+    double startSeconds = 0.0;
+    double durationSeconds = 0.0;
+};
+
 struct RenderVerificationResult
 {
     bool valid = false;
@@ -23,12 +29,24 @@ struct RenderVerificationResult
     double sampleRate = 0.0;
     unsigned int channelCount = 0;
     int64_t sampleCount = 0;
+    int64_t startSample = 0;
+    bool isExcerpt = false;
     float integratedLufs = -70.0f;
     float loudnessRangeLu = 0.0f;
     float maxTruePeakDbTp = -90.0f;
     float maxSamplePeakDbfs = -90.0f;
     float stereoCorrelation = 1.0f;
     float monoFoldLossDb = 0.0f;
+    bool stereoCorrelationAvailable = false;
+    bool monoFoldAvailable = false;
+    bool spectralBalanceAvailable = false;
+    bool upperMidBalanceAvailable = false;
+    bool lowBandMonoFoldAvailable = false;
+    bool upperMidMonoFoldAvailable = false;
+    float lowBandShareDb = -90.0f;
+    float upperMidBandShareDb = -90.0f;
+    float lowBandMonoFoldDb = 0.0f;
+    float upperMidMonoFoldDb = 0.0f;
     float dcOffsetDbfs = -90.0f;
     int64_t clippedSampleCount = 0;
     int64_t nonFiniteSampleCount = 0;
@@ -41,9 +59,17 @@ struct RenderVerificationResult
         return sampleRate > 0.0 ? static_cast<double>(sampleCount) / sampleRate : 0.0;
     }
 
+    juce::String describeScope() const
+    {
+        return isExcerpt && sampleRate > 0.0
+            ? "Selected passage: " + juce::String(static_cast<double>(startSample) / sampleRate, 3)
+                + " s start, " + juce::String(getDurationSeconds(), 3) + " s duration"
+            : "complete decoded file";
+    }
+
     int getTechnicalChecksAvailable() const noexcept
     {
-        return valid ? 3 + (channelCount > 1 ? 1 : 0) + (hasPeakCeiling ? 1 : 0) : 0;
+        return valid ? 3 + (monoFoldAvailable ? 1 : 0) + (hasPeakCeiling ? 1 : 0) : 0;
     }
 
     int getTechnicalChecksPassed() const noexcept
@@ -53,7 +79,7 @@ struct RenderVerificationResult
         int passed = (integratedLufs > -70.0f && std::abs(integratedLufs - targetLufs) <= 1.0f ? 1 : 0)
                    + (clippedSampleCount == 0 && nonFiniteSampleCount == 0 ? 1 : 0)
                    + (dcOffsetDbfs <= -40.0f ? 1 : 0);
-        if (channelCount > 1 && monoFoldLossDb >= -2.5f)
+        if (monoFoldAvailable && monoFoldLossDb >= -2.5f)
             ++passed;
         if (hasPeakCeiling && maxTruePeakDbTp <= peakCeilingDbTp + 0.1f)
             ++passed;
@@ -77,17 +103,29 @@ struct RenderVerificationResult
         text << "File: " << fileName << "\n"
              << "Duration: " << juce::String(getDurationSeconds(), 1) << " seconds; "
              << juce::String(static_cast<int>(sampleRate)) << " Hz; "
-             << juce::String(static_cast<int>(channelCount)) << " channel(s)\n\n"
+             << juce::String(static_cast<int>(channelCount)) << " channel(s)\n"
+             << "Scope: " << describeScope() << "\n\n"
              << "Integrated loudness: " << juce::String(integratedLufs, 1) << " LUFS-I; target "
              << juce::String(targetLufs, 1) << " LUFS ("
              << (std::abs(integratedLufs - targetLufs) <= 1.0f ? "within 1 LU" : "outside 1 LU") << ")\n"
              << "Loudness range: " << juce::String(loudnessRangeLu, 1) << " LU\n"
              << "Maximum true peak: " << juce::String(maxTruePeakDbTp, 2) << " dBTP\n"
              << "Maximum sample peak: " << juce::String(maxSamplePeakDbfs, 2) << " dBFS\n";
-        text << "Stereo correlation: " << juce::String(stereoCorrelation, 2)
-             << "; mono-fold level change: " << juce::String(monoFoldLossDb, 2) << " dB ("
-             << (channelCount <= 1 ? "not applicable" : (monoFoldLossDb >= -2.5f ? "within check" : "review"))
-             << ")\n"
+        text << "Stereo correlation: "
+             << (stereoCorrelationAvailable ? juce::String(stereoCorrelation, 2) : "unavailable")
+             << "; mono-fold level change: "
+             << (monoFoldAvailable
+                    ? juce::String(monoFoldLossDb, 2) + " dB (" + (monoFoldLossDb >= -2.5f ? "within check" : "review") + ")"
+                    : (channelCount <= 1 ? "not applicable to mono" : "unavailable: insufficient stereo signal"))
+             << "\n"
+             << "20-160 Hz mono-fold level change: "
+             << (lowBandMonoFoldAvailable ? juce::String(lowBandMonoFoldDb, 2) + " dB"
+                                        : (channelCount <= 1 ? "not applicable to mono" : "unavailable: insufficient valid low-frequency data"))
+             << " (relative to average channel energy; complete 4096-sample FFT windows)\n"
+             << "2-6 kHz mono-fold level change: "
+             << (upperMidMonoFoldAvailable ? juce::String(upperMidMonoFoldDb, 2) + " dB"
+                                          : (channelCount <= 1 ? "not applicable to mono" : "unavailable: insufficient valid upper-mid data"))
+             << " (relative to average channel energy; complete 4096-sample FFT windows)\n"
              << "DC offset: " << juce::String(dcOffsetDbfs, 1) << " dBFS ("
              << (dcOffsetDbfs <= -40.0f ? "within check" : "review") << ")\n"
              << "Technical delivery checks: " << getTechnicalChecksPassed() << "/"
@@ -100,6 +138,23 @@ struct RenderVerificationResult
         else
             text << "True-peak ceiling check: unavailable; no active Auto Master ceiling is configured.\n";
 
+        if (spectralBalanceAvailable)
+        {
+            text << "Spectral energy share, 20-160 Hz: " << juce::String(lowBandShareDb, 1)
+                 << " dB relative to 20 Hz-20 kHz (or Nyquist).\n";
+            if (upperMidBalanceAvailable)
+                text << "Spectral energy share, 2-6 kHz: " << juce::String(upperMidBandShareDb, 1)
+                     << " dB relative to the same range.\n";
+            text << "These broad FFT measurements use complete 4096-sample windows; any shorter trailing segment is excluded. "
+                    "They are not judgments of bass buildup or harshness; compare matching material and listen.\n";
+        }
+        else
+            text << "Spectral energy shares: unavailable (insufficient valid spectral data).\n";
+
+        if (lowBandMonoFoldAvailable && lowBandMonoFoldDb < -3.0f)
+            text << "Listening cue: 20-160 Hz loses over 3 dB on mono fold-down; listen for bass cancellation.\n";
+        if (upperMidMonoFoldAvailable && upperMidMonoFoldDb < -3.0f)
+            text << "Listening cue: 2-6 kHz loses over 3 dB on mono fold-down; listen for upper-mid cancellation.\n";
         if (clippedSampleCount > 0)
             text << "Warning: " << juce::String(static_cast<int64_t>(clippedSampleCount))
                  << " samples reached or exceeded -0.0001 dBFS; inspect the render for clipping.\n";
@@ -139,7 +194,7 @@ struct RenderVerificationResult
 
         if (hasPeakCeiling && maxTruePeakDbTp > peakCeilingDbTp + 0.1f)
             text << "Suggestion: reduce the final output or limiter ceiling, then analyze the revised render.\n";
-        text << "\nThese measurements describe the selected audio file only; they do not certify sound quality or replace listening.";
+        text << "\nThese measurements describe only the analyzed audio; they do not certify sound quality or replace listening.";
         return text;
     }
 
@@ -151,7 +206,7 @@ struct RenderVerificationResult
            << "- **Duration:** " << juce::String(getDurationSeconds(), 2) << " seconds\n"
            << "- **Format details:** " << juce::String(static_cast<int>(channelCount)) << " channel(s), "
            << juce::String(static_cast<int>(sampleRate)) << " Hz\n"
-           << "- **Analysis scope:** complete decoded file (" << juce::String(static_cast<int64_t>(sampleCount))
+           << "- **Analysis scope:** " << describeScope() << " (" << juce::String(static_cast<int64_t>(sampleCount))
            << " frames)\n\n"
            << "## Loudness and Peak Checks\n\n"
            << "- **Integrated loudness:** " << juce::String(integratedLufs, 2) << " LUFS-I; target "
@@ -163,9 +218,21 @@ struct RenderVerificationResult
            << "- **Loudness range:** " << juce::String(loudnessRangeLu, 2) << " LU\n"
            << "- **Maximum true peak:** " << juce::String(maxTruePeakDbTp, 2) << " dBTP\n"
            << "- **Maximum sample peak:** " << juce::String(maxSamplePeakDbfs, 2) << " dBFS\n";
-        md << "- **Stereo correlation:** " << juce::String(stereoCorrelation, 3) << "\n"
-           << "- **Mono-fold level change:** " << juce::String(monoFoldLossDb, 2) << " dB; "
-           << (channelCount <= 1 ? "not applicable to mono" : (monoFoldLossDb >= -2.5f ? "within -2.5 dB check" : "review mono compatibility")) << "\n"
+        md << "- **Stereo correlation:** "
+           << (stereoCorrelationAvailable ? juce::String(stereoCorrelation, 3) : "unavailable") << "\n"
+           << "- **Mono-fold level change:** "
+           << (monoFoldAvailable
+                ? juce::String(monoFoldLossDb, 2) + " dB; "
+                    + (monoFoldLossDb >= -2.5f ? "within -2.5 dB check" : "review mono compatibility")
+                : (channelCount <= 1 ? "not applicable to mono" : "unavailable: insufficient stereo signal")) << "\n"
+           << "- **20-160 Hz mono-fold level change:** "
+           << (lowBandMonoFoldAvailable ? juce::String(lowBandMonoFoldDb, 2) + " dB"
+                                       : (channelCount <= 1 ? "not applicable to mono" : "unavailable: insufficient valid low-frequency data"))
+           << " (complete 4096-sample FFT windows; listening cue, not a delivery check)\n"
+           << "- **2-6 kHz mono-fold level change:** "
+           << (upperMidMonoFoldAvailable ? juce::String(upperMidMonoFoldDb, 2) + " dB"
+                                        : (channelCount <= 1 ? "not applicable to mono" : "unavailable: insufficient valid upper-mid data"))
+           << " (complete 4096-sample FFT windows; listening cue, not a delivery check)\n"
            << "- **DC offset:** " << juce::String(dcOffsetDbfs, 2) << " dBFS; "
            << (dcOffsetDbfs <= -40.0f ? "within -40 dBFS check" : "review DC offset") << "\n"
            << "- **Technical delivery checks:** " << getTechnicalChecksPassed() << "/"
@@ -188,7 +255,7 @@ struct RenderVerificationResult
            << "- **Non-finite samples excluded:** "
            << juce::String(static_cast<int64_t>(nonFiniteSampleCount)) << "\n\n"
            << "## Interpretation\n\n" << createSummary()
-           << "\n\nMeasurements are calculated from the complete selected file. They do not certify sound quality, "
+           << "\n\nMeasurements are calculated from the analyzed audio only. They do not certify sound quality, "
               "delivery compliance, mono compatibility, or the absence of audible distortion; listen to the result "
               "and confirm the delivery requirements for its destination. The technical score only counts the checks shown above; "
               "it is not a measure of artistic quality.\n";
@@ -198,12 +265,31 @@ struct RenderVerificationResult
 
 class RenderVerificationAnalyzer
 {
+    friend class OfflineBatchStemRenderer;
+
+    static bool measureBufferLoudness(const juce::AudioBuffer<float>& buffer, double sampleRate,
+                                      float& integratedLufs, const std::atomic<bool>* cancelRequested = nullptr)
+    {
+        FullProgramMeter meter(sampleRate, 2);
+        constexpr int blockSize = 8192;
+        for (int position = 0; position < buffer.getNumSamples(); position += blockSize)
+        {
+            if (cancelRequested != nullptr && cancelRequested->load(std::memory_order_relaxed))
+                return false;
+            const int count = std::min(blockSize, buffer.getNumSamples() - position);
+            meter.pushBlock(buffer.getReadPointer(0) + position, buffer.getReadPointer(1) + position, count);
+        }
+        integratedLufs = meter.finish().integratedLufs;
+        return true;
+    }
+
 public:
     static RenderVerificationResult analyzeFile(const juce::File& file,
                                                 float targetLufs,
                                                 bool hasPeakCeiling,
                                                 float peakCeilingDbTp,
-                                                const std::atomic<bool>* cancelRequested = nullptr)
+                                                const std::atomic<bool>* cancelRequested = nullptr,
+                                                const RenderAnalysisRange* range = nullptr)
     {
         RenderVerificationResult result;
         result.fileName = file.getFileName();
@@ -225,7 +311,8 @@ public:
             result.errorMessage = "The selected file format could not be decoded.";
             return result;
         }
-        if (reader->lengthInSamples <= 0 || reader->sampleRate < 8000.0 || reader->sampleRate > 384000.0)
+        if (reader->lengthInSamples <= 0 || !std::isfinite(reader->sampleRate)
+            || reader->sampleRate < 8000.0 || reader->sampleRate > 384000.0)
         {
             result.errorMessage = "The selected file has an invalid duration or unsupported sample rate.";
             return result;
@@ -240,12 +327,34 @@ public:
         result.sampleRate = reader->sampleRate;
         result.channelCount = reader->numChannels;
         result.sampleCount = reader->lengthInSamples;
+        if (range != nullptr)
+        {
+            const double fileDuration = static_cast<double>(reader->lengthInSamples) / reader->sampleRate;
+            if (!std::isfinite(range->startSeconds) || !std::isfinite(range->durationSeconds)
+                || range->startSeconds < 0.0 || range->durationSeconds < 3.0
+                || range->startSeconds >= fileDuration
+                || range->durationSeconds > fileDuration - range->startSeconds)
+            {
+                result.errorMessage = "The passage must start within the file, last at least 3 seconds, and fit entirely within it.";
+                return result;
+            }
+            result.startSample = static_cast<int64_t>(std::llround(range->startSeconds * reader->sampleRate));
+            result.sampleCount = static_cast<int64_t>(std::llround(range->durationSeconds * reader->sampleRate));
+            if (result.startSample >= reader->lengthInSamples
+                || result.sampleCount > reader->lengthInSamples - result.startSample)
+            {
+                result.errorMessage = "The selected passage extends beyond the file after sample rounding.";
+                return result;
+            }
+            result.isExcerpt = true;
+        }
 
         FullProgramMeter meter(reader->sampleRate, reader->numChannels);
         constexpr int blockSize = 8192;
         juce::AudioBuffer<float> buffer(static_cast<int>(reader->numChannels), blockSize);
-        int64_t position = 0;
-        while (position < reader->lengthInSamples)
+        int64_t position = result.startSample;
+        const auto endPosition = result.startSample + result.sampleCount;
+        while (position < endPosition)
         {
             if (cancelRequested != nullptr && cancelRequested->load(std::memory_order_relaxed))
             {
@@ -254,7 +363,7 @@ public:
                 return result;
             }
 
-            const int count = static_cast<int>(std::min<int64_t>(blockSize, reader->lengthInSamples - position));
+            const int count = static_cast<int>(std::min<int64_t>(blockSize, endPosition - position));
             buffer.clear();
             if (!reader->read(&buffer, 0, count, position, true, reader->numChannels > 1))
             {
@@ -275,6 +384,16 @@ public:
         result.maxSamplePeakDbfs = measurements.maxSamplePeakDbfs;
         result.stereoCorrelation = measurements.stereoCorrelation;
         result.monoFoldLossDb = measurements.monoFoldLossDb;
+        result.stereoCorrelationAvailable = measurements.stereoCorrelationAvailable;
+        result.monoFoldAvailable = measurements.monoFoldAvailable;
+        result.spectralBalanceAvailable = measurements.spectralBalanceAvailable;
+        result.upperMidBalanceAvailable = measurements.upperMidBalanceAvailable;
+        result.lowBandMonoFoldAvailable = measurements.lowBandMonoFoldAvailable;
+        result.upperMidMonoFoldAvailable = measurements.upperMidMonoFoldAvailable;
+        result.lowBandShareDb = measurements.lowBandShareDb;
+        result.upperMidBandShareDb = measurements.upperMidBandShareDb;
+        result.lowBandMonoFoldDb = measurements.lowBandMonoFoldDb;
+        result.upperMidMonoFoldDb = measurements.upperMidMonoFoldDb;
         result.dcOffsetDbfs = measurements.dcOffsetDbfs;
         result.clippedSampleCount = measurements.clippedSampleCount;
         result.nonFiniteSampleCount = measurements.nonFiniteSampleCount;
@@ -301,6 +420,16 @@ public:
         return after.maxTruePeakDbTp + getLevelMatchGainDb(before, after);
     }
 
+    static bool haveComparableTechnicalChecks(const RenderVerificationResult& before,
+                                               const RenderVerificationResult& after) noexcept
+    {
+        return before.valid && after.valid
+            && before.monoFoldAvailable == after.monoFoldAvailable
+            && before.hasPeakCeiling == after.hasPeakCeiling
+            && std::abs(before.targetLufs - after.targetLufs) <= 0.01f
+            && (!before.hasPeakCeiling || std::abs(before.peakCeilingDbTp - after.peakCeilingDbTp) <= 0.01f);
+    }
+
     static juce::String createComparisonSummary(const RenderVerificationResult& before,
                                                 const RenderVerificationResult& after)
     {
@@ -312,21 +441,48 @@ public:
         };
         juce::String text;
         text << "Before: " << before.fileName << "\n"
-             << "After: " << after.fileName << "\n\n"
+             << before.describeScope() << "\n"
+             << "After: " << after.fileName << "\n"
+             << after.describeScope() << "\n\n"
              << "Technical delivery checks: " << before.getTechnicalChecksPassed() << "/"
              << before.getTechnicalChecksAvailable() << " (" << before.getTechnicalScorePercent() << "%) -> "
              << after.getTechnicalChecksPassed() << "/" << after.getTechnicalChecksAvailable()
-             << " (" << after.getTechnicalScorePercent() << "%); change "
-             << signedDelta(static_cast<float>(after.getTechnicalScorePercent() - before.getTechnicalScorePercent()), 0)
-             << " points\n"
+             << " (" << after.getTechnicalScorePercent() << "%); change ";
+        if (haveComparableTechnicalChecks(before, after))
+            text << signedDelta(static_cast<float>(after.getTechnicalScorePercent() - before.getTechnicalScorePercent()), 0)
+                 << " points\n";
+        else
+            text << "not comparable\n";
+        text
              << "Integrated loudness: " << juce::String(before.integratedLufs, 2) << " -> "
              << juce::String(after.integratedLufs, 2) << " LUFS-I; change "
              << signedDelta(after.integratedLufs - before.integratedLufs, 2) << " LU\n"
              << "Maximum true peak: " << juce::String(before.maxTruePeakDbTp, 2) << " -> "
              << juce::String(after.maxTruePeakDbTp, 2) << " dBTP; change "
              << signedDelta(after.maxTruePeakDbTp - before.maxTruePeakDbTp, 2) << " dB\n"
-             << "Mono-fold level change: " << juce::String(before.monoFoldLossDb, 2) << " -> "
-             << juce::String(after.monoFoldLossDb, 2) << " dB\n";
+             << "Mono-fold level change: "
+             << (before.monoFoldAvailable ? juce::String(before.monoFoldLossDb, 2) + " dB" : "unavailable")
+             << " -> "
+             << (after.monoFoldAvailable ? juce::String(after.monoFoldLossDb, 2) + " dB" : "unavailable") << "\n"
+             << "20-160 Hz mono-fold level change: "
+             << (before.lowBandMonoFoldAvailable ? juce::String(before.lowBandMonoFoldDb, 2) + " dB" : "unavailable")
+             << " -> "
+             << (after.lowBandMonoFoldAvailable ? juce::String(after.lowBandMonoFoldDb, 2) + " dB" : "unavailable")
+             << " (complete FFT windows; listen for cancellation)\n";
+        text << "2-6 kHz mono-fold level change: "
+             << (before.upperMidMonoFoldAvailable ? juce::String(before.upperMidMonoFoldDb, 2) + " dB" : "unavailable")
+             << " -> "
+             << (after.upperMidMonoFoldAvailable ? juce::String(after.upperMidMonoFoldDb, 2) + " dB" : "unavailable")
+             << " (complete FFT windows; listen for cancellation)\n";
+        if (before.spectralBalanceAvailable && after.spectralBalanceAvailable && before.sampleRate == after.sampleRate)
+        {
+            text << "Relative 20-160 Hz energy: " << juce::String(before.lowBandShareDb, 1)
+                 << " -> " << juce::String(after.lowBandShareDb, 1) << " dB of total spectral energy\n";
+            if (before.upperMidBalanceAvailable && after.upperMidBalanceAvailable)
+                text << "Relative 2-6 kHz energy: " << juce::String(before.upperMidBandShareDb, 1)
+                     << " -> " << juce::String(after.upperMidBandShareDb, 1) << " dB of total spectral energy\n";
+            text << "Spectral shares use complete 4096-sample windows; compare matching material and listen.\n";
+        }
         if (canLevelMatch(before, after))
         {
             const float levelMatchGainDb = getLevelMatchGainDb(before, after);
@@ -341,6 +497,8 @@ public:
              << createComparisonRecommendations(before, after)
              << "\nThese are technical measurements of the two selected files, not proof of improved sound quality. "
              << "Confirm matching arrangement and export settings, then level-match and listen.";
+        if (before.isExcerpt || after.isExcerpt)
+            text << "\nPassage measurements do not assess the complete render. Matched WAV export includes only the selected passages.";
         return text;
     }
 
@@ -352,9 +510,11 @@ public:
         if (std::abs(before.getDurationSeconds() - after.getDurationSeconds()) > durationTolerance)
             warnings.add("duration differs");
         if (before.sampleRate != after.sampleRate)
-            warnings.add("sample rate differs");
+            warnings.add("sample rate differs (spectral shares are not compared)");
         if (before.channelCount != after.channelCount)
             warnings.add("channel count differs");
+        if (before.monoFoldAvailable != after.monoFoldAvailable)
+            warnings.add("available technical checks differ");
         if (std::abs(before.targetLufs - after.targetLufs) > 0.01f)
             warnings.add("loudness targets differ");
         if (before.hasPeakCeiling != after.hasPeakCeiling
@@ -387,11 +547,26 @@ public:
                 ? "The after render is below its loudness target, but gain alone would exceed the true-peak ceiling; do not use gain-only correction."
                 : "The after render is outside its loudness target; consider a small output-level adjustment, then re-check true peak.");
         }
-        if (after.channelCount > 1 && after.monoFoldLossDb < -2.5f)
+        if (after.monoFoldAvailable && after.monoFoldLossDb < -2.5f)
             recommendations.add("The after render loses more than 2.5 dB on mono fold-down; inspect phase and side content, then re-check mono.");
+        if (after.lowBandMonoFoldAvailable && after.lowBandMonoFoldDb < -3.0f)
+            recommendations.add("The after render loses over 3 dB of 20-160 Hz energy on mono fold-down; listen for bass cancellation.");
+        if (after.upperMidMonoFoldAvailable && after.upperMidMonoFoldDb < -3.0f)
+            recommendations.add("The after render loses over 3 dB of 2-6 kHz energy on mono fold-down; listen for upper-mid cancellation.");
         if (after.dcOffsetDbfs > -40.0f)
             recommendations.add("The after render has measurable DC offset; remove it before further dynamics or loudness processing.");
-        if (after.getTechnicalScorePercent() < before.getTechnicalScorePercent())
+        if (before.spectralBalanceAvailable && after.spectralBalanceAvailable && before.sampleRate == after.sampleRate)
+        {
+            if (after.lowBandShareDb > -50.0f && after.lowBandShareDb - before.lowBandShareDb > 3.0f)
+                recommendations.add("The after render has over 3 dB more relative 20-160 Hz energy than the before render; listen for low-end buildup.");
+            if (before.upperMidBalanceAvailable && after.upperMidBalanceAvailable
+                && after.upperMidBandShareDb > -50.0f
+                && after.upperMidBandShareDb - before.upperMidBandShareDb > 3.0f)
+                recommendations.add("The after render has over 3 dB more relative 2-6 kHz energy than the before render; listen for harshness.");
+        }
+        if (!haveComparableTechnicalChecks(before, after))
+            recommendations.add("The technical checks differ between renders; do not interpret the score change as an improvement or regression.");
+        else if (after.getTechnicalScorePercent() < before.getTechnicalScorePercent())
             recommendations.add("Fewer technical checks pass after the change; review each failed check and revert or adjust if listening also regresses.");
         else if (after.getTechnicalScorePercent() > before.getTechnicalScorePercent())
             recommendations.add("More technical checks pass after the change; still level-match and listen because this score is not subjective quality.");
@@ -411,14 +586,21 @@ public:
         report << "# Before / After Render Comparison\n\n"
                << "- **Before render:** " << before.fileName << "\n"
                << "- **After render:** " << after.fileName << "\n"
-               << "- **Comparison scope:** complete decoded files; ensure the arrangement and export settings match.\n\n"
+               << "- **Before scope:** " << before.describeScope() << "\n"
+               << "- **After scope:** " << after.describeScope() << "\n"
+               << "- **Comparability:** ensure the arrangement and export settings match.\n";
+        if (before.isExcerpt || after.isExcerpt)
+            report << "- **Passage limitation:** these measurements do not assess the complete render.\n";
+        report << "\n"
                << "| Technical measure | Before | After | Change |\n"
                << "|---|---:|---:|---:|\n"
                << "| Delivery checks passed | " << before.getTechnicalChecksPassed() << "/"
                << before.getTechnicalChecksAvailable() << " (" << before.getTechnicalScorePercent() << "%) | "
                << after.getTechnicalChecksPassed() << "/" << after.getTechnicalChecksAvailable()
                << " (" << after.getTechnicalScorePercent() << "%) | "
-               << after.getTechnicalScorePercent() - before.getTechnicalScorePercent() << " points |\n"
+               << (haveComparableTechnicalChecks(before, after)
+                    ? juce::String(after.getTechnicalScorePercent() - before.getTechnicalScorePercent()) + " points"
+                    : "not comparable") << " |\n"
                << "| Integrated loudness (LUFS-I) | " << juce::String(before.integratedLufs, 2) << " | "
                << juce::String(after.integratedLufs, 2) << " | "
                << juce::String(after.integratedLufs - before.integratedLufs, 2) << " LU |\n"
@@ -435,11 +617,30 @@ public:
                << "| Maximum true peak (dBTP) | " << juce::String(before.maxTruePeakDbTp, 2) << " | "
                << juce::String(after.maxTruePeakDbTp, 2) << " | "
                << juce::String(after.maxTruePeakDbTp - before.maxTruePeakDbTp, 2) << " dB |\n"
-               << "| Mono-fold level change (dB) | " << juce::String(before.monoFoldLossDb, 2) << " | "
-               << juce::String(after.monoFoldLossDb, 2) << " | — |\n"
+               << "| Mono-fold level change (dB) | "
+               << (before.monoFoldAvailable ? juce::String(before.monoFoldLossDb, 2) : "unavailable") << " | "
+               << (after.monoFoldAvailable ? juce::String(after.monoFoldLossDb, 2) : "unavailable") << " | — |\n"
+               << "| 20-160 Hz mono-fold level change (dB) | "
+               << (before.lowBandMonoFoldAvailable ? juce::String(before.lowBandMonoFoldDb, 2) : "unavailable") << " | "
+               << (after.lowBandMonoFoldAvailable ? juce::String(after.lowBandMonoFoldDb, 2) : "unavailable") << " | — |\n"
+               << "| 2-6 kHz mono-fold level change (dB) | "
+               << (before.upperMidMonoFoldAvailable ? juce::String(before.upperMidMonoFoldDb, 2) : "unavailable") << " | "
+               << (after.upperMidMonoFoldAvailable ? juce::String(after.upperMidMonoFoldDb, 2) : "unavailable") << " | — |\n"
                << "| DC offset (dBFS) | " << juce::String(before.dcOffsetDbfs, 2) << " | "
-               << juce::String(after.dcOffsetDbfs, 2) << " | — |\n\n"
-               << "## Review guidance\n\n"
+               << juce::String(after.dcOffsetDbfs, 2) << " | — |\n";
+        if (before.spectralBalanceAvailable && after.spectralBalanceAvailable && before.sampleRate == after.sampleRate)
+        {
+            report << "| Relative 20-160 Hz energy (dB) | " << juce::String(before.lowBandShareDb, 1)
+                   << " | " << juce::String(after.lowBandShareDb, 1) << " | "
+                   << juce::String(after.lowBandShareDb - before.lowBandShareDb, 1) << " dB |\n";
+            if (before.upperMidBalanceAvailable && after.upperMidBalanceAvailable)
+                report << "| Relative 2-6 kHz energy (dB) | " << juce::String(before.upperMidBandShareDb, 1)
+                       << " | " << juce::String(after.upperMidBandShareDb, 1) << " | "
+                       << juce::String(after.upperMidBandShareDb - before.upperMidBandShareDb, 1) << " dB |\n";
+            report << "\nSpectral shares use complete 4096-sample windows relative to 20 Hz-20 kHz (or Nyquist). "
+                      "They describe the analyzed audio, not mix quality.\n";
+        }
+        report << "\n## Review guidance\n\n"
                << createComparisonWarnings(before, after)
                << createComparisonRecommendations(before, after) << "\n"
                << "The score counts only the configurable delivery checks shown in each render report. "
@@ -462,6 +663,16 @@ private:
         float maxSamplePeakDbfs = -90.0f;
         float stereoCorrelation = 1.0f;
         float monoFoldLossDb = 0.0f;
+        bool stereoCorrelationAvailable = false;
+        bool monoFoldAvailable = false;
+        bool spectralBalanceAvailable = false;
+        bool upperMidBalanceAvailable = false;
+        bool lowBandMonoFoldAvailable = false;
+        bool upperMidMonoFoldAvailable = false;
+        float lowBandShareDb = -90.0f;
+        float upperMidBandShareDb = -90.0f;
+        float lowBandMonoFoldDb = 0.0f;
+        float upperMidMonoFoldDb = 0.0f;
         float dcOffsetDbfs = -90.0f;
         int64_t clippedSampleCount = 0;
         int64_t nonFiniteSampleCount = 0;
@@ -522,6 +733,9 @@ private:
     public:
         FullProgramMeter(double sampleRate, unsigned int channelCount)
             : channelCount(channelCount),
+              sampleRate(sampleRate),
+              spectrumFft(kSpectrumOrder),
+              spectrumWindow(kSpectrumSize, juce::dsp::WindowingFunction<float>::hann),
               leftFilter(sampleRate),
               rightFilter(sampleRate),
               integratedWindow(static_cast<size_t>(std::max(1, static_cast<int>(std::lround(sampleRate * 0.4)))), 0.0),
@@ -543,6 +757,22 @@ private:
                     ++nonFiniteSampleCount;
                 float l = leftNonFinite ? 0.0f : left[i];
                 float r = right == nullptr ? l : (rightNonFinite ? 0.0f : right[i]);
+                const bool spectrumInputSafe = std::abs(l) <= 1000000.0f && std::abs(r) <= 1000000.0f;
+                spectrumInvalid = spectrumInvalid || leftNonFinite || rightNonFinite || !spectrumInputSafe;
+                spectrumLeft[static_cast<size_t>(spectrumIndex)] = spectrumInputSafe ? l : 0.0f;
+                spectrumRight[static_cast<size_t>(spectrumIndex)] = spectrumInputSafe ? r : 0.0f;
+                spectrumMono[static_cast<size_t>(spectrumIndex)] = spectrumInputSafe ? (l + r) * 0.5f : 0.0f;
+                if (++spectrumIndex == kSpectrumSize)
+                {
+                    accumulateSpectrum(spectrumLeft);
+                    if (channelCount > 1)
+                    {
+                        accumulateSpectrum(spectrumRight);
+                        accumulateMonoSpectrum();
+                    }
+                    ++spectrumWindows;
+                    spectrumIndex = 0;
+                }
                 const double weightedL = leftFilter.process(static_cast<double>(l));
                 const double weightedR = channelCount > 1 ? rightFilter.process(static_cast<double>(r)) : 0.0;
                 const double energy = weightedL * weightedL + weightedR * weightedR;
@@ -656,8 +886,21 @@ private:
                 }
             }
 
-            measurements.maxTruePeakDbTp = maxTruePeak > 1e-6f
-                ? 20.0f * std::log10(maxTruePeak) : -90.0f;
+            auto tailLeft = truePeakHistoryL;
+            auto tailRight = truePeakHistoryR;
+            float completeTruePeak = std::max(maxTruePeak, maxSamplePeak);
+            for (size_t sample = 0; sample < tailLeft.size() - 1; ++sample)
+            {
+                std::move(tailLeft.begin() + 1, tailLeft.end(), tailLeft.begin());
+                std::move(tailRight.begin() + 1, tailRight.end(), tailRight.begin());
+                tailLeft.back() = 0.0f;
+                tailRight.back() = 0.0f;
+                completeTruePeak = std::max(completeTruePeak,
+                    std::max(SpectralAnalyzer::ituTruePeak4x(tailLeft),
+                             channelCount > 1 ? SpectralAnalyzer::ituTruePeak4x(tailRight) : 0.0f));
+            }
+            measurements.maxTruePeakDbTp = completeTruePeak > 1e-6f
+                ? 20.0f * std::log10(completeTruePeak) : -90.0f;
             measurements.maxSamplePeakDbfs = maxSamplePeak > 1e-6f
                 ? 20.0f * std::log10(maxSamplePeak) : -90.0f;
             if (sampleCount > 0)
@@ -670,17 +913,23 @@ private:
                 const double varianceRight = std::max(0.0, sumRightSquared - sumRight * sumRight / count);
                 const double correlationDenominator = std::sqrt(varianceLeft * varianceRight);
                 if (channelCount > 1 && correlationDenominator > 1e-12)
+                {
                     measurements.stereoCorrelation = static_cast<float>(
                         std::clamp(covariance / correlationDenominator, -1.0, 1.0));
+                    measurements.stereoCorrelationAvailable = true;
+                }
 
                 if (channelCount > 1)
                 {
                     const double stereoMeanSquare = (sumLeftSquared + sumRightSquared) / (2.0 * count);
                     const double monoMeanSquare = sumMonoSquared / count;
                     if (stereoMeanSquare > 1e-12)
+                    {
                         measurements.monoFoldLossDb = monoMeanSquare > 1e-12
                             ? static_cast<float>(10.0 * std::log10(monoMeanSquare / stereoMeanSquare))
                             : -90.0f;
+                        measurements.monoFoldAvailable = true;
+                    }
                 }
                 const double dcOffset = std::max(std::abs(meanLeft), std::abs(meanRight));
                 measurements.dcOffsetDbfs = dcOffset > 1e-6
@@ -689,11 +938,93 @@ private:
             }
             measurements.clippedSampleCount = clippedSampleCount;
             measurements.nonFiniteSampleCount = nonFiniteSampleCount;
+            if (!spectrumInvalid && std::isfinite(spectrumTotalEnergy) && spectrumTotalEnergy > 1e-12)
+            {
+                measurements.spectralBalanceAvailable = true;
+                measurements.upperMidBalanceAvailable = sampleRate >= 12000.0;
+                measurements.lowBandShareDb = static_cast<float>(10.0 * std::log10(
+                    std::max(spectrumLowEnergy / spectrumTotalEnergy, 1e-9)));
+                measurements.upperMidBandShareDb = static_cast<float>(10.0 * std::log10(
+                    std::max(spectrumUpperMidEnergy / spectrumTotalEnergy, 1e-9)));
+            }
+            const double lowEnergyFloor = static_cast<double>(spectrumWindows) * kSpectrumSize * kSpectrumSize * 1e-10;
+            if (channelCount > 1 && !spectrumInvalid && spectrumWindows > 0
+                && std::isfinite(spectrumLowEnergy) && std::isfinite(spectrumMonoLowEnergy)
+                && spectrumLowEnergy > lowEnergyFloor)
+            {
+                measurements.lowBandMonoFoldAvailable = true;
+                measurements.lowBandMonoFoldDb = static_cast<float>(10.0 * std::log10(
+                    std::max(spectrumMonoLowEnergy / (0.5 * spectrumLowEnergy), 1e-9)));
+            }
+            if (channelCount > 1 && sampleRate >= 12000.0 && !spectrumInvalid && spectrumWindows > 0
+                && std::isfinite(spectrumUpperMidEnergy) && std::isfinite(spectrumMonoUpperMidEnergy)
+                && spectrumUpperMidEnergy > lowEnergyFloor)
+            {
+                measurements.upperMidMonoFoldAvailable = true;
+                measurements.upperMidMonoFoldDb = static_cast<float>(10.0 * std::log10(
+                    std::max(spectrumMonoUpperMidEnergy / (0.5 * spectrumUpperMidEnergy), 1e-9)));
+            }
             return measurements;
         }
 
     private:
+        static constexpr int kSpectrumOrder = 12;
+        static constexpr int kSpectrumSize = 1 << kSpectrumOrder;
+
+        void accumulateSpectrum(std::array<float, kSpectrumSize * 2>& data)
+        {
+            spectrumWindow.multiplyWithWindowingTable(data.data(), kSpectrumSize);
+            spectrumFft.performFrequencyOnlyForwardTransform(data.data());
+            for (int bin = 1; bin <= kSpectrumSize / 2; ++bin)
+            {
+                const double frequency = static_cast<double>(bin) * sampleRate / kSpectrumSize;
+                if (frequency < 20.0 || frequency > 20000.0)
+                    continue;
+                const double magnitude = data[static_cast<size_t>(bin)];
+                const double energy = magnitude * magnitude;
+                spectrumTotalEnergy += energy;
+                if (frequency <= 160.0)
+                    spectrumLowEnergy += energy;
+                if (frequency >= 2000.0 && frequency <= 6000.0)
+                    spectrumUpperMidEnergy += energy;
+            }
+        }
+
+        void accumulateMonoSpectrum()
+        {
+            spectrumWindow.multiplyWithWindowingTable(spectrumMono.data(), kSpectrumSize);
+            spectrumFft.performFrequencyOnlyForwardTransform(spectrumMono.data());
+            for (int bin = 1; bin <= kSpectrumSize / 2; ++bin)
+            {
+                const double frequency = static_cast<double>(bin) * sampleRate / kSpectrumSize;
+                if (frequency >= 20.0 && frequency <= 160.0)
+                {
+                    const double magnitude = spectrumMono[static_cast<size_t>(bin)];
+                    spectrumMonoLowEnergy += magnitude * magnitude;
+                }
+                if (frequency >= 2000.0 && frequency <= 6000.0)
+                {
+                    const double magnitude = spectrumMono[static_cast<size_t>(bin)];
+                    spectrumMonoUpperMidEnergy += magnitude * magnitude;
+                }
+            }
+        }
+
         unsigned int channelCount;
+        double sampleRate;
+        juce::dsp::FFT spectrumFft;
+        juce::dsp::WindowingFunction<float> spectrumWindow;
+        std::array<float, kSpectrumSize * 2> spectrumLeft {};
+        std::array<float, kSpectrumSize * 2> spectrumRight {};
+        std::array<float, kSpectrumSize * 2> spectrumMono {};
+        int spectrumIndex = 0;
+        int64_t spectrumWindows = 0;
+        double spectrumTotalEnergy = 0.0;
+        double spectrumLowEnergy = 0.0;
+        double spectrumUpperMidEnergy = 0.0;
+        double spectrumMonoLowEnergy = 0.0;
+        double spectrumMonoUpperMidEnergy = 0.0;
+        bool spectrumInvalid = false;
         KWeightingFilter leftFilter;
         KWeightingFilter rightFilter;
         std::vector<double> integratedWindow;

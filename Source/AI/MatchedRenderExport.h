@@ -40,10 +40,22 @@ inline MatchedRenderExportResult exportMatchedRenders(
     const auto afterTime = afterFile.getLastModificationTime();
     const auto beforeSize = beforeFile.getSize();
     const auto afterSize = afterFile.getSize();
+    if ((before.isExcerpt && (!std::isfinite(before.sampleRate) || before.sampleRate <= 0.0
+                              || before.startSample < 0 || before.sampleCount <= 0))
+        || (after.isExcerpt && (!std::isfinite(after.sampleRate) || after.sampleRate <= 0.0
+                                || after.startSample < 0 || after.sampleCount <= 0)))
+    {
+        result.error = "The selected passage range is invalid; analyze both files again.";
+        return result;
+    }
+    const RenderAnalysisRange beforeRange { before.isExcerpt ? static_cast<double>(before.startSample) / before.sampleRate : 0.0,
+                                            before.isExcerpt ? static_cast<double>(before.sampleCount) / before.sampleRate : 0.0 };
+    const RenderAnalysisRange afterRange { after.isExcerpt ? static_cast<double>(after.startSample) / after.sampleRate : 0.0,
+                                           after.isExcerpt ? static_cast<double>(after.sampleCount) / after.sampleRate : 0.0 };
     const auto currentBefore = RenderVerificationAnalyzer::analyzeFile(
-        beforeFile, before.targetLufs, false, 0.0f, cancelFlag);
+        beforeFile, before.targetLufs, false, 0.0f, cancelFlag, before.isExcerpt ? &beforeRange : nullptr);
     const auto currentAfter = RenderVerificationAnalyzer::analyzeFile(
-        afterFile, after.targetLufs, false, 0.0f, cancelFlag);
+        afterFile, after.targetLufs, false, 0.0f, cancelFlag, after.isExcerpt ? &afterRange : nullptr);
     if (currentBefore.cancelled || currentAfter.cancelled)
     {
         result.error = "Export cancelled.";
@@ -52,6 +64,12 @@ inline MatchedRenderExportResult exportMatchedRenders(
     if (!RenderVerificationAnalyzer::canLevelMatch(currentBefore, currentAfter)
         || !std::isfinite(currentBefore.integratedLufs) || !std::isfinite(currentAfter.integratedLufs)
         || currentBefore.nonFiniteSampleCount != 0 || currentAfter.nonFiniteSampleCount != 0
+        || (before.isExcerpt && (currentBefore.startSample != before.startSample
+                                 || currentBefore.sampleCount != before.sampleCount
+                                 || currentBefore.sampleRate != before.sampleRate))
+        || (after.isExcerpt && (currentAfter.startSample != after.startSample
+                                || currentAfter.sampleCount != after.sampleCount
+                                || currentAfter.sampleRate != after.sampleRate))
         || beforeFile.getLastModificationTime() != beforeTime || afterFile.getLastModificationTime() != afterTime
         || beforeFile.getSize() != beforeSize || afterFile.getSize() != afterSize)
     {
@@ -64,7 +82,12 @@ inline MatchedRenderExportResult exportMatchedRenders(
     auto beforeReader = std::unique_ptr<juce::AudioFormatReader>(formats.createReaderFor(beforeFile));
     auto afterReader = std::unique_ptr<juce::AudioFormatReader>(formats.createReaderFor(afterFile));
     if (!beforeReader || !afterReader
-        || beforeReader->lengthInSamples != currentBefore.sampleCount || afterReader->lengthInSamples != currentAfter.sampleCount
+        || currentBefore.startSample > beforeReader->lengthInSamples
+        || currentBefore.sampleCount > beforeReader->lengthInSamples - currentBefore.startSample
+        || currentAfter.startSample > afterReader->lengthInSamples
+        || currentAfter.sampleCount > afterReader->lengthInSamples - currentAfter.startSample
+        || (!currentBefore.isExcerpt && beforeReader->lengthInSamples != currentBefore.sampleCount)
+        || (!currentAfter.isExcerpt && afterReader->lengthInSamples != currentAfter.sampleCount)
         || beforeReader->sampleRate != currentBefore.sampleRate || afterReader->sampleRate != currentAfter.sampleRate
         || beforeReader->numChannels != currentBefore.channelCount || afterReader->numChannels != currentAfter.channelCount)
     {
@@ -90,7 +113,7 @@ inline MatchedRenderExportResult exportMatchedRenders(
     result.afterFile = result.directory.getChildFile("After - matched.wav");
 
     auto writeFile = [cancelFlag](juce::AudioFormatReader& reader, const juce::File& file,
-                                  float gainDb) -> juce::String {
+                                  float gainDb, int64_t start, int64_t length) -> juce::String {
         juce::WavAudioFormat format;
         auto stream = file.createOutputStream();
         if (!stream)
@@ -104,11 +127,12 @@ inline MatchedRenderExportResult exportMatchedRenders(
         constexpr int blockSize = 8192;
         juce::AudioBuffer<float> buffer(static_cast<int>(reader.numChannels), blockSize);
         const float gain = juce::Decibels::decibelsToGain(gainDb);
-        for (int64_t position = 0; position < reader.lengthInSamples;)
+        const auto end = start + length;
+        for (int64_t position = start; position < end;)
         {
             if (cancelFlag != nullptr && cancelFlag->load(std::memory_order_relaxed))
                 return "Export cancelled. Partial files may remain.";
-            const int count = static_cast<int>(std::min<int64_t>(blockSize, reader.lengthInSamples - position));
+            const int count = static_cast<int>(std::min<int64_t>(blockSize, end - position));
             buffer.clear();
             if (!reader.read(&buffer, 0, count, position, true, true))
                 return "Could not read the entire source; partial files may remain.";
@@ -124,9 +148,11 @@ inline MatchedRenderExportResult exportMatchedRenders(
             return "Could not flush the WAV output; partial files may remain.";
         return {};
     };
-    result.error = writeFile(*beforeReader, result.beforeFile, result.beforeGainDb);
+    result.error = writeFile(*beforeReader, result.beforeFile, result.beforeGainDb,
+                             currentBefore.startSample, currentBefore.sampleCount);
     if (result.error.isEmpty())
-        result.error = writeFile(*afterReader, result.afterFile, result.afterGainDb);
+        result.error = writeFile(*afterReader, result.afterFile, result.afterGainDb,
+                                 currentAfter.startSample, currentAfter.sampleCount);
     if (result.error.isNotEmpty())
         return result;
     if (beforeFile.getLastModificationTime() != beforeTime || afterFile.getLastModificationTime() != afterTime

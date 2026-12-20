@@ -32,6 +32,85 @@ public:
     juce::Font getComboBoxFont(juce::ComboBox&) override;
 };
 
+// A combo box that can tell a person's choice (menu pick, arrow keys, wheel) from a value pushed in by
+// a parameter attachment, preset load, undo or AutoMix; all of those raise the same onChange.
+class UserGestureComboBox : public juce::ComboBox
+{
+public:
+    ~UserGestureComboBox() override
+    {
+        if (popupShown)
+            juce::PopupMenu::dismissAllActiveMenus();
+    }
+
+    // Same popup as the stock combo box, but a pick is marked as the user's before the change is sent.
+    void showPopup() override
+    {
+        if (popupShown)
+            return;
+
+        auto menu = *getRootMenu();
+        const int selectedId = getSelectedId();
+        for (juce::PopupMenu::MenuItemIterator iterator(menu, true); iterator.next();)
+        {
+            auto& item = iterator.getItem();
+            if (item.itemID != 0)
+                item.isTicked = (item.itemID == selectedId);
+        }
+        if (menu.getNumItems() == 0)
+            menu.addItem(1, "No choices", false, false);
+
+        auto& lf = getLookAndFeel();
+        juce::Label sizing; // The stock popup sizes its rows from the inner text label, which V4 insets by 1 px.
+        sizing.setBounds(1, 1, getWidth() - 30, getHeight() - 2);
+        menu.setLookAndFeel(&lf);
+        popupShown = true;
+        menu.showMenuAsync(lf.getOptionsForComboBoxPopupMenu(*this, sizing),
+                           [safe = juce::Component::SafePointer<UserGestureComboBox>(this)](int result) {
+                               if (safe == nullptr)
+                                   return;
+                               safe->popupShown = false;
+                               safe->hidePopup();
+                               if (result != 0)
+                                   safe->setSelectionByUser([&] { safe->setSelectedId(result); });
+                           });
+    }
+
+    bool keyPressed(const juce::KeyPress& key) override
+    {
+        bool handled = false;
+        setSelectionByUser([&] { handled = juce::ComboBox::keyPressed(key); });
+        return handled;
+    }
+
+    void mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel) override
+    {
+        setSelectionByUser([&] { juce::ComboBox::mouseWheelMove(e, wheel); });
+    }
+
+    // Call from onChange. True once per user-made change; false for anything pushed in from outside.
+    bool consumeUserChange() noexcept
+    {
+        const bool user = userChangePending;
+        userChangePending = false;
+        return user;
+    }
+
+private:
+    // The combo box sends its change asynchronously, so remember that this one was ours.
+    template <typename Change>
+    void setSelectionByUser(Change&& change)
+    {
+        const int before = getSelectedId();
+        change();
+        if (getSelectedId() != before)
+            userChangePending = true;
+    }
+
+    bool userChangePending = false;
+    bool popupShown = false;
+};
+
 class StereoRadarComponent : public juce::Component
 {
 public:
@@ -115,9 +194,16 @@ private:
     void openStandaloneSongChooser();
     void openMixReportSaveDialog();
     void openRenderedAudioVerificationChooser();
+    void openCodecAuditionChooser();
+    void startCodecAudition(int mode);
     void showRenderedAudioVerificationResult(const aiautopan::RenderVerificationResult& result);
     void openRenderedAudioVerificationReportSaveDialog(aiautopan::RenderVerificationResult result);
-    void openRenderedAudioComparisonChooser();
+    void openRenderedAudioComparisonChooser(bool selectedPassages = false);
+    void findRenderedAudioPassage(juce::File beforeFile, juce::File afterFile,
+                                  double beforeStart, double afterStart, double duration);
+    void startRenderedAudioComparison(juce::File beforeFile, juce::File afterFile,
+                                      bool selectedPassages, double beforeStart,
+                                      double afterStart, double duration);
     void showRenderedAudioComparisonResult(aiautopan::RenderVerificationResult before,
                                            aiautopan::RenderVerificationResult after,
                                            juce::File beforeFile, juce::File afterFile);
@@ -131,6 +217,10 @@ private:
                                            juce::String notes);
     void startOrReviewMasterMix();
     void confirmLinkedUndo(bool redo);
+    void confirmProposalHistory(bool redo);
+    void confirmStopWaitingForProposalHistory();
+    void confirmStopWaitingForMixDelivery();
+    void editSectionTimeline(const juce::String& initialText = {}, bool useInitialText = false);
     bool linkedUndoConfirmationOpen = false;
     void showPendingWholeSongReviewDialog();
     void toggleStandaloneRecordWav();
@@ -147,6 +237,8 @@ private:
     juce::TooltipWindow tooltipWindow { this, 700 };
     std::unique_ptr<juce::FileChooser> fileChooser;
     std::unique_ptr<juce::AlertWindow> comparisonNotesWindow;
+    std::unique_ptr<juce::AlertWindow> comparisonRangeWindow;
+    std::unique_ptr<juce::AlertWindow> sectionTimelineWindow;
     std::unique_ptr<juce::AlertWindow> actionSearchWindow;
     std::unique_ptr<juce::ThreadPool> renderVerificationPool;
     std::shared_ptr<std::atomic<bool>> renderVerificationCancelFlag = std::make_shared<std::atomic<bool>>(false);
@@ -157,7 +249,7 @@ private:
     juce::ComboBox genreBox;
     juce::ComboBox modeBox;
     juce::ComboBox trackPriorityBox;
-    juce::ComboBox roleOverrideBox;
+    UserGestureComboBox roleOverrideBox;
     juce::ComboBox monitorBox;
     juce::ComboBox studioFlavorBox;
     juce::ComboBox studioVibeBox;
@@ -239,6 +331,8 @@ private:
     juce::ComboBox mixStyleBox;
     juce::Slider vocalForwardSlider;
     juce::Slider lowEndWeightSlider;
+    juce::Slider sectionLevelStrengthSlider;
+    juce::Slider sectionLevelToleranceSlider;
     juce::Slider transientSlider;
     juce::Slider saturationSlider;
     juce::Slider airLiftSlider;
@@ -281,6 +375,8 @@ private:
     juce::Label sidechainLabel;
     juce::Label vocalForwardLabel;
     juce::Label lowEndWeightLabel;
+    juce::Label sectionLevelStrengthLabel;
+    juce::Label sectionLevelToleranceLabel;
     juce::Label transientLabel;
     juce::Label saturationLabel;
     juce::Label airLiftLabel;
@@ -327,6 +423,8 @@ private:
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> mixStyleAttachment;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> vocalForwardAttachment;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> lowEndWeightAttachment;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> sectionLevelStrengthAttachment;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> sectionLevelToleranceAttachment;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> transientAttachment;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> saturationAttachment;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> airLiftAttachment;
@@ -436,6 +534,7 @@ private:
         void refresh();
         void focusTrackList();
         void updatePreviewButton();
+        void updateAnalysisNotice(const AIAutoPanAudioProcessor::UIStateSnapshot& snapshot);
         void paint(juce::Graphics& g) override;
         void resized() override;
         void visibilityChanged() override;

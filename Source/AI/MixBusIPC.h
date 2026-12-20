@@ -1,6 +1,7 @@
 #pragma once
 
 #include "AudioFeatures.h"
+#include "SectionTimeline.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -28,6 +29,7 @@ inline constexpr uint8_t kTrackBlocksMasterDirectives = 1u << 3;
 inline constexpr uint8_t kTrackLimitsDirectiveTargets = 1u << 4;
 inline constexpr uint8_t kTrackExcludesDirectiveTargets = 1u << 5;
 inline constexpr uint8_t kTrackPinsLiveTargets = 1u << 6;
+inline constexpr uint8_t kTrackManualRole = 1u << 7;
 
 struct SharedTrackSlot
 {
@@ -52,6 +54,8 @@ struct SharedTrackSlot
     float integratedLufs = -70.0f; // v59.0: Gated LUFS-I for Master makeup anchoring
     float loudnessRangeLu = 0.0f;
     float maxTruePeakDbTp = -90.0f;
+    float analysisPeakDbTp = -90.0f;
+    uint32_t analysisPeakEpoch = 0;
     float dynamicRangePlr = 12.0f;
     float spectralTiltDb = 0.0f;
     int32_t detectedRole = static_cast<int32_t>(InstrumentRole::PluckArp);
@@ -108,7 +112,7 @@ struct SharedTrackSlot
     float masterMidCutDb = 0.0f;
     float masterSideAirDb = 0.0f;
     float masterMakeupDb = 0.0f;
-    uint8_t channelFeaturesMask = 0; // bit0=LinPhaseCh, bit1=Lookahead3ms, bit2=ExtSC24, bit3=block, bit4=limits, bit5=exclusions
+    uint8_t channelFeaturesMask = 0; // bits 0-2: DSP features; 3-6: protections; 7: manual role
     uint8_t directiveLimitPreset = 0;
     uint8_t directiveExclusions = 0;
     uint8_t liveTargetPins = 0;
@@ -211,7 +215,8 @@ enum class DirectiveReceipt : uint8_t
     Accepted,
     AcceptedWithProtections,
     Blocked,
-    Rejected
+    Rejected,
+    Unconfirmed
 };
 
 struct SharedDirectiveReceipt
@@ -227,10 +232,61 @@ struct DirectiveDeliverySnapshot
     std::vector<uint64_t> liveInstances;
 };
 
+enum class HistoryReceipt : uint8_t { Pending = 0, Restored, NoSnapshot };
+
+struct SharedHistoryReceipt
+{
+    uint64_t targetInstanceId = 0;
+    char trackName[32] = {};
+    HistoryReceipt result = HistoryReceipt::Pending;
+};
+
+enum class SectionTimelineReceipt : uint8_t { Pending = 0, Prepared, Disabled, Invalid };
+
+struct SharedSectionTimelineReceipt
+{
+    uint64_t targetInstanceId = 0;
+    char trackName[32] = {};
+    SectionTimelineReceipt result = SectionTimelineReceipt::Pending;
+};
+
+struct SectionTimelineDeliverySnapshot
+{
+    uint32_t epoch = 0;
+    std::vector<SharedSectionTimelineReceipt> receipts;
+    std::vector<uint64_t> liveInstances;
+};
+
+struct HistoryDeliverySnapshot
+{
+    uint32_t epoch = 0;
+    bool redo = false;
+    std::vector<SharedHistoryReceipt> receipts;
+    std::vector<uint64_t> liveInstances;
+};
+
+enum class ProposalHistoryReceipt : uint8_t { Pending = 0, Restored, NoProposal, Changed, Unconfirmed };
+
+struct SharedProposalHistoryReceipt
+{
+    uint64_t targetInstanceId = 0;
+    ProposalHistoryReceipt result = ProposalHistoryReceipt::Pending;
+};
+
+struct ProposalHistoryDeliverySnapshot
+{
+    uint32_t epoch = 0;
+    uint32_t directiveEpoch = 0;
+    bool redo = false;
+    std::vector<SharedProposalHistoryReceipt> receipts;
+    std::vector<uint64_t> liveInstances;
+};
+
 inline constexpr int kMaxGlobalParams = 96;
 
 struct MasterConductorState
 {
+    uint32_t analysisPeakEpoch = 0;
     bool masterActive = false;
     int32_t globalGenre = 0;
     float globalSpread = 0.85f;
@@ -253,6 +309,15 @@ struct MasterConductorState
     RemoteTrackCommand myRemoteCmd {};
     uint32_t undoEpoch = 0;
     uint32_t redoEpoch = 0;
+    uint32_t historyEpoch = 0;
+    bool historyRedo = false;
+    bool historyTargeted = false;
+    uint32_t proposalHistoryEpoch = 0;
+    uint32_t proposalHistoryDirectiveEpoch = 0;
+    bool proposalHistoryRedo = false;
+    bool proposalHistoryTargeted = false;
+    uint32_t sectionTimelineEpoch = 0;
+    SectionTimeline sectionTimeline {};
 
     // v50.0: Pre- vs Post-AutoMix Loudness-Matched A/B Audition Sync
     uint32_t autoMixAbEpoch = 0;
@@ -277,8 +342,16 @@ struct SharedMixBusState
     uint32_t autoFixEpoch = 0;
     uint32_t mixRecallEpoch = 0;
     uint32_t directiveEpoch = 0;
+    uint32_t analysisPeakEpoch = 0;
     uint32_t undoEpoch = 0;
     uint32_t redoEpoch = 0;
+    uint32_t historyEpoch = 0;
+    uint8_t historyRedo = 0;
+    uint32_t proposalHistoryEpoch = 0;
+    uint32_t proposalHistoryDirectiveEpoch = 0;
+    uint8_t proposalHistoryRedo = 0;
+    uint32_t sectionTimelineEpoch = 0;
+    SectionTimeline sectionTimeline {};
     uint32_t autoMixAbEpoch = 0;
     uint8_t autoMixAbShowPre = 0;
     float recallPolish = 75.0f;
@@ -324,6 +397,9 @@ struct SharedMixBusState
     SharedTrackSlot slots[kMaxMixTracks] = {};
     SharedTrackDirective directives[kMaxMixTracks] = {};
     SharedDirectiveReceipt directiveReceipts[kMaxMixTracks] = {};
+    SharedHistoryReceipt historyReceipts[kMaxMixTracks] = {};
+    SharedSectionTimelineReceipt sectionTimelineReceipts[kMaxMixTracks] = {};
+    SharedProposalHistoryReceipt proposalHistoryReceipts[kMaxMixTracks] = {};
     RemoteTrackCommand remoteCommands[kMaxMixTracks] = {};
 
     // v25.0 / v51.1: Global-parameter mirror (a change on any instance is mirrored instantaneously)
@@ -354,6 +430,9 @@ struct MixTrackSnapshot
     float integratedLufs = -70.0f;
     float loudnessRangeLu = 0.0f;
     float maxTruePeakDbTp = -90.0f;
+    float analysisPeakDbTp = -90.0f;
+    uint32_t analysisPeakEpoch = 0;
+    bool analysisPeakFromFallback = false;
     float dynamicRangePlr = 12.0f;
     float spectralTiltDb = 0.0f;
     InstrumentRole role = InstrumentRole::PluckArp;
@@ -410,7 +489,7 @@ struct MixTrackSnapshot
     float masterMidCutDb = 0.0f;
     float masterSideAirDb = 0.0f;
     float masterMakeupDb = 0.0f;
-    uint8_t channelFeaturesMask = 0; // bit0=LinPhaseCh, bit1=Lookahead3ms, bit2=ExtSC24, bit3=block, bit4=limits, bit5=exclusions
+    uint8_t channelFeaturesMask = 0; // bits 0-2: DSP features; 3-6: protections; 7: manual role
     uint8_t directiveLimitPreset = 0;
     uint8_t directiveExclusions = 0;
     uint8_t liveTargetPins = 0;
@@ -425,7 +504,7 @@ class MixBusIPC
 {
 public:
     static constexpr uint32_t kMagic = 0x4149504Eu; // "AIPN"
-    static constexpr uint32_t kVersion = 37;
+    static constexpr uint32_t kVersion = 45;
     static constexpr int64_t kStaleTimeoutMs = 2500;
     static constexpr int64_t kSidechainDecayMs = 220;
     static constexpr int64_t kSpectralDecayMs = 150;
@@ -836,14 +915,17 @@ public:
 
     bool acknowledgeDirective(uint32_t epoch, uint64_t instanceId, DirectiveReceipt result)
     {
-        if (epoch == 0 || instanceId == 0 || result == DirectiveReceipt::Pending || !lockBus())
+        if (epoch == 0 || instanceId == 0
+            || (result != DirectiveReceipt::Accepted && result != DirectiveReceipt::AcceptedWithProtections
+                && result != DirectiveReceipt::Blocked && result != DirectiveReceipt::Rejected)
+            || !lockBus())
             return false;
         auto* state = getStatePtr();
         ensureInitialized(state);
         if (state->directiveEpoch == epoch)
         {
             for (auto& receipt : state->directiveReceipts)
-                if (receipt.targetInstanceId == instanceId)
+                if (receipt.targetInstanceId == instanceId && receipt.result == DirectiveReceipt::Pending)
                 {
                     receipt.result = result;
                     break;
@@ -851,6 +933,30 @@ public:
         }
         unlockBus();
         return true;
+    }
+
+    bool stopWaitingForDirectiveDelivery(uint32_t epoch)
+    {
+        if (epoch == 0 || !lockBus())
+            return false;
+        auto* state = getStatePtr();
+        ensureInitialized(state);
+        bool changed = false;
+        if (state->directiveEpoch == epoch)
+        {
+            for (size_t i = 0; i < kMaxMixTracks; ++i)
+            {
+                auto& receipt = state->directiveReceipts[i];
+                if (receipt.targetInstanceId != 0 && receipt.result == DirectiveReceipt::Pending)
+                {
+                    receipt.result = DirectiveReceipt::Unconfirmed;
+                    state->directives[i].valid = 0;
+                    changed = true;
+                }
+            }
+        }
+        unlockBus();
+        return changed;
     }
 
     bool snapshotDirectiveDelivery(DirectiveDeliverySnapshot& out)
@@ -917,32 +1023,306 @@ public:
     }
 
     // v42.0: Broadcast global multi-track Undo / Redo across all linked channels in this DAW process
-    void broadcastUndo()
+    bool broadcastUndo(uint32_t* sentEpoch = nullptr, uint64_t initiatorId = 0,
+                       uint32_t* historyEpoch = nullptr)
     {
-        if (!lockBus())
-            return;
-        SharedMixBusState* state = getStatePtr();
-        if (state != nullptr)
-        {
-            ensureInitialized(state);
-            state->undoEpoch += 1;
-            state->optimizeEpoch += 1;
-        }
-        unlockBus();
+        return broadcastHistory(false, sentEpoch, initiatorId, historyEpoch);
     }
 
-    void broadcastRedo()
+    bool broadcastRedo(uint32_t* sentEpoch = nullptr, uint64_t initiatorId = 0,
+                       uint32_t* historyEpoch = nullptr)
+    {
+        return broadcastHistory(true, sentEpoch, initiatorId, historyEpoch);
+    }
+
+    bool broadcastHistory(bool redo, uint32_t* sentEpoch, uint64_t initiatorId,
+                          uint32_t* historyEpoch)
     {
         if (!lockBus())
-            return;
+            return false;
         SharedMixBusState* state = getStatePtr();
         if (state != nullptr)
         {
             ensureInitialized(state);
-            state->redoEpoch += 1;
+            const auto now = currentEpochMs();
+            size_t count = 0;
+            bool initiatorPresent = initiatorId == 0;
+            for (const auto& slot : state->slots)
+            {
+                if (slot.instanceId != 0 && slot.lastHeartbeatMs > 0
+                    && now - slot.lastHeartbeatMs < kStaleTimeoutMs)
+                {
+                    ++count;
+                    initiatorPresent = initiatorPresent || slot.instanceId == initiatorId;
+                }
+            }
+            if (!initiatorPresent && count >= kMaxMixTracks)
+            {
+                unlockBus();
+                return false;
+            }
+            std::memset(state->historyReceipts, 0, sizeof(state->historyReceipts));
+            count = 0;
+            for (const auto& slot : state->slots)
+                if (slot.instanceId != 0 && slot.lastHeartbeatMs > 0
+                    && now - slot.lastHeartbeatMs < kStaleTimeoutMs)
+                {
+                    auto& receipt = state->historyReceipts[count++];
+                    receipt.targetInstanceId = slot.instanceId;
+                    std::memcpy(receipt.trackName, slot.trackName, sizeof(receipt.trackName));
+                    receipt.trackName[sizeof(receipt.trackName) - 1] = '\0';
+                }
+            if (!initiatorPresent)
+                state->historyReceipts[count].targetInstanceId = initiatorId;
+            state->historyEpoch += 1;
+            if (state->historyEpoch == 0)
+                state->historyEpoch = 1;
+            state->historyRedo = redo ? 1 : 0;
+            auto& actionEpoch = redo ? state->redoEpoch : state->undoEpoch;
+            actionEpoch += 1;
             state->optimizeEpoch += 1;
+            if (sentEpoch != nullptr)
+                *sentEpoch = actionEpoch;
+            if (historyEpoch != nullptr)
+                *historyEpoch = state->historyEpoch;
         }
         unlockBus();
+        return state != nullptr;
+    }
+
+    bool acknowledgeHistory(uint32_t epoch, uint64_t instanceId, HistoryReceipt result)
+    {
+        if (epoch == 0 || instanceId == 0 || result == HistoryReceipt::Pending || !lockBus())
+            return false;
+        auto* state = getStatePtr();
+        ensureInitialized(state);
+        if (state->historyEpoch == epoch)
+            for (auto& receipt : state->historyReceipts)
+                if (receipt.targetInstanceId == instanceId)
+                {
+                    receipt.result = result;
+                    break;
+                }
+        unlockBus();
+        return true;
+    }
+
+    bool snapshotHistoryDelivery(HistoryDeliverySnapshot& out)
+    {
+        HistoryDeliverySnapshot snapshot;
+        snapshot.receipts.reserve(kMaxMixTracks);
+        snapshot.liveInstances.reserve(kMaxMixTracks);
+        if (!lockBus())
+            return false;
+        auto* state = getStatePtr();
+        ensureInitialized(state);
+        snapshot.epoch = state->historyEpoch;
+        snapshot.redo = state->historyRedo != 0;
+        const auto now = currentEpochMs();
+        for (const auto& receipt : state->historyReceipts)
+            if (receipt.targetInstanceId != 0)
+                snapshot.receipts.push_back(receipt);
+        for (const auto& slot : state->slots)
+            if (slot.instanceId != 0 && slot.lastHeartbeatMs > 0
+                && now - slot.lastHeartbeatMs < kStaleTimeoutMs)
+                snapshot.liveInstances.push_back(slot.instanceId);
+        unlockBus();
+        out = std::move(snapshot);
+        return true;
+    }
+
+    bool broadcastProposalHistory(uint32_t directiveEpoch, bool redo, uint32_t* sentEpoch = nullptr)
+    {
+        if (directiveEpoch == 0 || !lockBus())
+            return false;
+        auto* state = getStatePtr();
+        if (state == nullptr)
+        {
+            unlockBus();
+            return false;
+        }
+        ensureInitialized(state);
+        std::array<SharedProposalHistoryReceipt, kMaxMixTracks> targets {};
+        size_t count = 0;
+        bool allowed = state->directiveEpoch == directiveEpoch;
+        if (state->proposalHistoryEpoch != 0)
+            for (const auto& receipt : state->proposalHistoryReceipts)
+                if (receipt.targetInstanceId != 0 && receipt.result == ProposalHistoryReceipt::Pending)
+                    allowed = false;
+        const bool previousForProposal = state->proposalHistoryDirectiveEpoch == directiveEpoch;
+        if (allowed && previousForProposal)
+        {
+            allowed = (state->proposalHistoryRedo != 0) != redo;
+            for (const auto& receipt : state->proposalHistoryReceipts)
+            {
+                if (receipt.targetInstanceId == 0)
+                    continue;
+                if (receipt.result == ProposalHistoryReceipt::Pending)
+                    allowed = false;
+                else if (receipt.result == ProposalHistoryReceipt::Restored)
+                    targets[count++].targetInstanceId = receipt.targetInstanceId;
+            }
+        }
+        else if (allowed && !redo)
+        {
+            for (const auto& receipt : state->directiveReceipts)
+            {
+                if (receipt.targetInstanceId == 0)
+                    continue;
+                if (receipt.result == DirectiveReceipt::Pending)
+                    allowed = false;
+                else if (receipt.result == DirectiveReceipt::Accepted
+                         || receipt.result == DirectiveReceipt::AcceptedWithProtections)
+                    targets[count++].targetInstanceId = receipt.targetInstanceId;
+            }
+        }
+        else
+            allowed = false;
+        if (!allowed || count == 0)
+        {
+            unlockBus();
+            return false;
+        }
+        std::copy(targets.begin(), targets.end(), std::begin(state->proposalHistoryReceipts));
+        state->proposalHistoryDirectiveEpoch = directiveEpoch;
+        state->proposalHistoryRedo = redo ? 1 : 0;
+        if (++state->proposalHistoryEpoch == 0)
+            ++state->proposalHistoryEpoch;
+        ++state->optimizeEpoch;
+        if (sentEpoch != nullptr)
+            *sentEpoch = state->proposalHistoryEpoch;
+        unlockBus();
+        return true;
+    }
+
+    bool acknowledgeProposalHistory(uint32_t epoch, uint64_t instanceId, ProposalHistoryReceipt result)
+    {
+        if (epoch == 0 || instanceId == 0
+            || (result != ProposalHistoryReceipt::Restored && result != ProposalHistoryReceipt::NoProposal
+                && result != ProposalHistoryReceipt::Changed) || !lockBus())
+            return false;
+        auto* state = getStatePtr();
+        ensureInitialized(state);
+        if (state->proposalHistoryEpoch == epoch)
+            for (auto& receipt : state->proposalHistoryReceipts)
+                if (receipt.targetInstanceId == instanceId && receipt.result == ProposalHistoryReceipt::Pending)
+                {
+                    receipt.result = result;
+                    break;
+                }
+        unlockBus();
+        return true;
+    }
+
+    bool stopWaitingForProposalHistory(uint32_t epoch)
+    {
+        if (epoch == 0 || !lockBus())
+            return false;
+        auto* state = getStatePtr();
+        ensureInitialized(state);
+        bool changed = false;
+        if (state->proposalHistoryEpoch == epoch)
+            for (auto& receipt : state->proposalHistoryReceipts)
+                if (receipt.targetInstanceId != 0 && receipt.result == ProposalHistoryReceipt::Pending)
+                {
+                    receipt.result = ProposalHistoryReceipt::Unconfirmed;
+                    changed = true;
+                }
+        unlockBus();
+        return changed;
+    }
+
+    bool snapshotProposalHistoryDelivery(ProposalHistoryDeliverySnapshot& out)
+    {
+        ProposalHistoryDeliverySnapshot snapshot;
+        snapshot.receipts.reserve(kMaxMixTracks);
+        snapshot.liveInstances.reserve(kMaxMixTracks);
+        if (!lockBus())
+            return false;
+        auto* state = getStatePtr();
+        ensureInitialized(state);
+        snapshot.epoch = state->proposalHistoryEpoch;
+        snapshot.directiveEpoch = state->proposalHistoryDirectiveEpoch;
+        snapshot.redo = state->proposalHistoryRedo != 0;
+        const auto now = currentEpochMs();
+        for (const auto& receipt : state->proposalHistoryReceipts)
+            if (receipt.targetInstanceId != 0)
+                snapshot.receipts.push_back(receipt);
+        for (const auto& slot : state->slots)
+            if (slot.instanceId != 0 && slot.lastHeartbeatMs > 0
+                && now - slot.lastHeartbeatMs < kStaleTimeoutMs)
+                snapshot.liveInstances.push_back(slot.instanceId);
+        unlockBus();
+        out = std::move(snapshot);
+        return true;
+    }
+
+    bool publishSectionTimeline(const SectionTimeline& timeline, uint32_t* publishedEpoch = nullptr)
+    {
+        if (!isValidSectionTimeline(timeline) || !lockBus())
+            return false;
+        auto* state = getStatePtr();
+        ensureInitialized(state);
+        state->sectionTimeline = timeline;
+        if (++state->sectionTimelineEpoch == 0)
+            ++state->sectionTimelineEpoch;
+        std::fill(std::begin(state->sectionTimelineReceipts), std::end(state->sectionTimelineReceipts),
+                  SharedSectionTimelineReceipt {});
+        const auto now = currentEpochMs();
+        size_t index = 0;
+        for (const auto& slot : state->slots)
+            if (slot.instanceId != 0 && slot.lastHeartbeatMs > 0
+                && now - slot.lastHeartbeatMs < kStaleTimeoutMs)
+            {
+                auto& receipt = state->sectionTimelineReceipts[index++];
+                receipt.targetInstanceId = slot.instanceId;
+                std::memcpy(receipt.trackName, slot.trackName, sizeof(receipt.trackName));
+            }
+        if (publishedEpoch != nullptr)
+            *publishedEpoch = state->sectionTimelineEpoch;
+        ++state->optimizeEpoch;
+        unlockBus();
+        return true;
+    }
+
+    bool acknowledgeSectionTimeline(uint32_t epoch, uint64_t instanceId, SectionTimelineReceipt result)
+    {
+        if (epoch == 0 || instanceId == 0 || result == SectionTimelineReceipt::Pending || !lockBus())
+            return false;
+        auto* state = getStatePtr();
+        ensureInitialized(state);
+        if (state->sectionTimelineEpoch == epoch)
+            for (auto& receipt : state->sectionTimelineReceipts)
+                if (receipt.targetInstanceId == instanceId && receipt.result == SectionTimelineReceipt::Pending)
+                {
+                    receipt.result = result;
+                    break;
+                }
+        unlockBus();
+        return true;
+    }
+
+    bool snapshotSectionTimelineDelivery(SectionTimelineDeliverySnapshot& out)
+    {
+        SectionTimelineDeliverySnapshot snapshot;
+        snapshot.receipts.reserve(kMaxMixTracks);
+        snapshot.liveInstances.reserve(kMaxMixTracks);
+        if (!lockBus())
+            return false;
+        auto* state = getStatePtr();
+        ensureInitialized(state);
+        snapshot.epoch = state->sectionTimelineEpoch;
+        const auto now = currentEpochMs();
+        for (const auto& receipt : state->sectionTimelineReceipts)
+            if (receipt.targetInstanceId != 0)
+                snapshot.receipts.push_back(receipt);
+        for (const auto& slot : state->slots)
+            if (slot.instanceId != 0 && slot.lastHeartbeatMs > 0
+                && now - slot.lastHeartbeatMs < kStaleTimeoutMs)
+                snapshot.liveInstances.push_back(slot.instanceId);
+        unlockBus();
+        out = std::move(snapshot);
+        return true;
     }
 
     // v50.0: Broadcast Pre- vs Post-AutoMix A/B Audition toggle across all linked tracks
@@ -958,6 +1338,23 @@ public:
             state->autoMixAbEpoch += 1;
         }
         unlockBus();
+    }
+
+    uint32_t beginAnalysisPeakCapture()
+    {
+        if (!lockBus())
+            return 0;
+        auto* state = getStatePtr();
+        uint32_t epoch = 0;
+        if (state != nullptr)
+        {
+            ensureInitialized(state);
+            if (++state->analysisPeakEpoch == 0)
+                ++state->analysisPeakEpoch;
+            epoch = state->analysisPeakEpoch;
+        }
+        unlockBus();
+        return epoch;
     }
 
     // Sync self slot, collect all live tracks, and read Master Conductor / Reference state
@@ -993,6 +1390,7 @@ public:
 
             // Read Master Conductor + Reference state
             outMaster.masterActive = (state->masterHeartbeatMs > 0 && (nowMs - state->masterHeartbeatMs) < kStaleTimeoutMs);
+            outMaster.analysisPeakEpoch = state->analysisPeakEpoch;
             outMaster.globalGenre = state->globalGenre;
             outMaster.globalSpread = state->globalSpread;
             outMaster.globalUnmask = state->globalUnmask;
@@ -1006,6 +1404,27 @@ public:
             outMaster.directiveEpoch = state->directiveEpoch;
             outMaster.undoEpoch = state->undoEpoch;
             outMaster.redoEpoch = state->redoEpoch;
+            outMaster.historyEpoch = state->historyEpoch;
+            outMaster.historyRedo = state->historyRedo != 0;
+            outMaster.proposalHistoryEpoch = state->proposalHistoryEpoch;
+            outMaster.proposalHistoryDirectiveEpoch = state->proposalHistoryDirectiveEpoch;
+            outMaster.proposalHistoryRedo = state->proposalHistoryRedo != 0;
+            outMaster.proposalHistoryTargeted = false;
+            for (const auto& receipt : state->proposalHistoryReceipts)
+                if (receipt.targetInstanceId == self.instanceId && receipt.result == ProposalHistoryReceipt::Pending)
+                {
+                    outMaster.proposalHistoryTargeted = true;
+                    break;
+                }
+            outMaster.sectionTimelineEpoch = state->sectionTimelineEpoch;
+            outMaster.sectionTimeline = state->sectionTimeline;
+            outMaster.historyTargeted = false;
+            for (const auto& receipt : state->historyReceipts)
+                if (receipt.targetInstanceId == self.instanceId)
+                {
+                    outMaster.historyTargeted = true;
+                    break;
+                }
             outMaster.autoMixAbEpoch = state->autoMixAbEpoch;
             outMaster.autoMixAbShowPre = (state->autoMixAbShowPre != 0);
             outMaster.myDirective = SharedTrackDirective{};
@@ -1087,6 +1506,8 @@ public:
                 s.integratedLufs = self.integratedLufs;
                 s.loudnessRangeLu = self.loudnessRangeLu;
                 s.maxTruePeakDbTp = self.maxTruePeakDbTp;
+                s.analysisPeakDbTp = self.analysisPeakDbTp;
+                s.analysisPeakEpoch = self.analysisPeakEpoch;
                 s.dynamicRangePlr = self.dynamicRangePlr;
                 s.spectralTiltDb = self.spectralTiltDb;
                 s.detectedRole = static_cast<int32_t>(self.role);
@@ -1186,6 +1607,8 @@ public:
                 snap.integratedLufs = s.integratedLufs;
                 snap.loudnessRangeLu = s.loudnessRangeLu;
                 snap.maxTruePeakDbTp = s.maxTruePeakDbTp;
+                snap.analysisPeakDbTp = s.analysisPeakDbTp;
+                snap.analysisPeakEpoch = s.analysisPeakEpoch;
                 snap.dynamicRangePlr = s.dynamicRangePlr;
                 snap.spectralTiltDb = s.spectralTiltDb;
                 snap.role = static_cast<InstrumentRole>(s.detectedRole);
@@ -1343,13 +1766,13 @@ private:
         const uint32_t scopePid = (customScopePid != 0) ? customScopePid : static_cast<uint32_t>(GetCurrentProcessId());
         const std::string pidSuffix = "_PID_" + std::to_string(scopePid);
 #if defined(SMARTASS_DEMO_VERSION) && SMARTASS_DEMO_VERSION
-        const std::string mutexName = "Local\\AIAutoPanVST_Demo_MixBus_Mutex_v37" + pidSuffix;
-        const std::string mapName   = "Local\\AIAutoPanVST_Demo_MixBus_v37" + pidSuffix;
-        const std::string poisonName = "Local\\AIAutoPanVST_Demo_MixBus_Poison_v37" + pidSuffix;
+        const std::string mutexName = "Local\\AIAutoPanVST_Demo_MixBus_Mutex_v45" + pidSuffix;
+        const std::string mapName   = "Local\\AIAutoPanVST_Demo_MixBus_v45" + pidSuffix;
+        const std::string poisonName = "Local\\AIAutoPanVST_Demo_MixBus_Poison_v45" + pidSuffix;
 #else
-        const std::string mutexName = "Local\\AIAutoPanVST_MixBus_Mutex_v37" + pidSuffix;
-        const std::string mapName   = "Local\\AIAutoPanVST_MixBus_v37" + pidSuffix;
-        const std::string poisonName = "Local\\AIAutoPanVST_MixBus_Poison_v37" + pidSuffix;
+        const std::string mutexName = "Local\\AIAutoPanVST_MixBus_Mutex_v45" + pidSuffix;
+        const std::string mapName   = "Local\\AIAutoPanVST_MixBus_v45" + pidSuffix;
+        const std::string poisonName = "Local\\AIAutoPanVST_MixBus_Poison_v45" + pidSuffix;
 #endif
         poisonHandle = CreateEventA(nullptr, TRUE, FALSE, poisonName.c_str());
         mutexHandle = CreateMutexA(nullptr, FALSE, mutexName.c_str());

@@ -1,6 +1,7 @@
 #include "PluginEditor.h"
 #include "ActionMenuSearch.h"
 #include "AI/MatchedRenderExport.h"
+#include "AI/PassageMatcher.h"
 #include "BinaryData.h"
 #include <charconv>
 #include <cmath>
@@ -451,14 +452,28 @@ void StereoRadarComponent::paint(juce::Graphics& g)
     g.drawRoundedRectangle(bounds.reduced(0.5f), 10.0f, (monWarn || snapshot.masterBusMode) ? 1.8f : 1.0f);
 
     // Top-left Live Arrangement Section Pill (DROP / BUILDUP / BREAKDOWN)
-    const auto secCol = sectionColour(snapshot.detectedSection);
+    auto displayedSection = snapshot.detectedSection;
+    const bool manualScene = snapshot.sectionSceneMorphActive && snapshot.sectionSceneSelection >= 1
+                             && snapshot.sectionSceneSelection <= 3;
+    const bool timelineActive = snapshot.sectionSceneMorphActive && snapshot.sectionTimelineScene >= 1
+                                && snapshot.sectionTimelineScene <= 3 && !manualScene;
+    const int chosenScene = manualScene ? snapshot.sectionSceneSelection : snapshot.sectionTimelineScene;
+    if (manualScene || timelineActive)
+        displayedSection = chosenScene == 1 ? aiautopan::MixSection::Drop
+                         : chosenScene == 2 ? aiautopan::MixSection::Breakdown
+                                            : aiautopan::MixSection::Buildup;
+    const auto secCol = sectionColour(displayedSection);
     auto secPill = juce::Rectangle<float>(bounds.getX() + 12.0f, bounds.getY() + 10.0f, 108.0f, 24.0f);
     g.setColour(secCol.withAlpha(0.20f));
     g.fillRoundedRectangle(secPill, 6.0f);
     g.setColour(secCol);
     g.drawRoundedRectangle(secPill, 6.0f, 1.2f);
     g.setFont(juce::FontOptions(11.5f, juce::Font::bold));
-    g.drawText(aiautopan::getMixSectionName(snapshot.detectedSection), secPill, juce::Justification::centred);
+    const juce::String sectionLabel = manualScene || timelineActive
+        ? juce::String(manualScene ? "SCENE: " : "MAP: ")
+            + (chosenScene == 1 ? "DROP" : chosenScene == 2 ? "BREAK" : "BUILD")
+        : aiautopan::getMixSectionName(snapshot.detectedSection);
+    g.drawText(sectionLabel, secPill, juce::Justification::centred);
 
     // Top-right Master Conductor / Reference Track pill
     if (snapshot.masterBusMode || snapshot.masterLinked || snapshot.refLoaded || snapshot.receivedMasterDirective || snapshot.isMasterListening || snapshot.stemRescueActive)
@@ -703,8 +718,11 @@ void StereoRadarComponent::paint(juce::Graphics& g)
     }
 
     g.setFont(juce::FontOptions(12.0f, juce::Font::bold));
-    g.setColour((snapshot.listenRefActive || snapshot.deltaListenActive || snapshot.monoCheckActive || snapshot.aiBypassActive) ? kWarnAmber : kTextPrimary);
-    const juce::String statusBanner = snapshot.listenRefActive
+    g.setColour((snapshot.codecAuditionMode != 0 || snapshot.listenRefActive || snapshot.deltaListenActive || snapshot.monoCheckActive || snapshot.aiBypassActive) ? kWarnAmber : kTextPrimary);
+    const juce::String statusBanner = snapshot.codecAuditionMode != 0
+        ? (snapshot.codecAuditionMode == 1 ? "   [CODEC ORIGINAL - LIVE OUTPUT REPLACED]"
+                                           : "   [VORBIS PREVIEW - LIVE OUTPUT REPLACED]")
+        : snapshot.listenRefActive
         ? juce::String::fromUTF8("   [AUDITIONING REFERENCE A/B \xE2\x80\x94 LOUDNESS MATCHED]")
         : snapshot.deltaListenActive
             ? juce::String::fromUTF8("   [DELTA LISTEN \xE2\x80\x94 HEARING AI DIFFERENCE]")
@@ -835,6 +853,10 @@ AIAutoPanAudioProcessorEditor::AIAutoPanAudioProcessorEditor(AIAutoPanAudioProce
     roleOverrideBox.setTooltip("Auto uses the detected role and shows its confidence in the role badge. Override the role when the classification is wrong; low-confidence tracks are excluded from AutoMix until reviewed.");
     roleAttachment = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(
         audioProcessor.getAPVTS(), "roleOverride", roleOverrideBox);
+    roleOverrideBox.onChange = [this]() {
+        if (roleOverrideBox.consumeUserChange())
+            audioProcessor.recordUserRoleCorrection(roleOverrideBox.getSelectedItemIndex());
+    };
 
     monitorBox.addItemList({ "Studio", "Club PA", "Phone", "Car", "Earbuds" }, 1);
     addAndMakeVisible(monitorBox);
@@ -1076,6 +1098,8 @@ AIAutoPanAudioProcessorEditor::AIAutoPanAudioProcessorEditor(AIAutoPanAudioProce
     addAndMakeVisible(mixStyleBox);
     setupKnob(vocalForwardSlider, vocalForwardLabel, "VOCAL FWD", " dB");
     setupKnob(lowEndWeightSlider, lowEndWeightLabel, "LOW WEIGHT", " dB");
+    setupKnob(sectionLevelStrengthSlider, sectionLevelStrengthLabel, "SECTION EVEN", "%");
+    setupKnob(sectionLevelToleranceSlider, sectionLevelToleranceLabel, "SECTION TOL", " dB");
     setupKnob(transientSlider, transientLabel, "AI PUNCH", "%");
     setupKnob(saturationSlider, saturationLabel, "AI WARMTH", "%");
     setupKnob(airLiftSlider, airLiftLabel, "AIR LIFT", "%");
@@ -1156,6 +1180,10 @@ AIAutoPanAudioProcessorEditor::AIAutoPanAudioProcessorEditor(AIAutoPanAudioProce
         audioProcessor.getAPVTS(), "vocalForwardDb", vocalForwardSlider);
     lowEndWeightAttachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
         audioProcessor.getAPVTS(), "lowEndWeightDb", lowEndWeightSlider);
+    sectionLevelStrengthAttachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
+        audioProcessor.getAPVTS(), "sectionLevelStrength", sectionLevelStrengthSlider);
+    sectionLevelToleranceAttachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
+        audioProcessor.getAPVTS(), "sectionLevelTolerance", sectionLevelToleranceSlider);
     transientAttachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
         audioProcessor.getAPVTS(), "transientAmount", transientSlider);
     saturationAttachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
@@ -1226,6 +1254,7 @@ AIAutoPanAudioProcessorEditor::~AIAutoPanAudioProcessorEditor()
 {
     stopTimer();
     audioProcessor.stopPendingMasterPreview();
+    audioProcessor.stopCodecAudition();
     renderVerificationCancelFlag->store(true, std::memory_order_relaxed);
     if (renderVerificationPool != nullptr)
         renderVerificationPool->removeAllJobs(true, -1);
@@ -1577,7 +1606,7 @@ void AIAutoPanAudioProcessorEditor::openStandaloneSongChooser()
                     juce::MessageBoxIconType::WarningIcon,
                     "Could Not Open Audio",
                     "Could not load \"" + file.getFileName()
-                        + "\". The file may be unsupported, damaged, or too short.");
+                        + "\". Choose a mono or stereo file that is supported, undamaged, and at least 512 samples long.");
             }
         }
     });
@@ -1612,6 +1641,87 @@ void AIAutoPanAudioProcessorEditor::openMixReportSaveDialog()
             "Report Exported",
             "Mix Engineering Report saved to:\n" + reportFile.getFullPathName());
     });
+}
+
+void AIAutoPanAudioProcessorEditor::openCodecAuditionChooser()
+{
+    if (renderVerificationInProgress || audioProcessor.getCodecAuditionMode() != 0)
+    {
+        juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
+            "Codec Preview Unavailable", "Stop the codec preview and wait for any audio analysis to finish first.");
+        return;
+    }
+    fileChooser = std::make_unique<juce::FileChooser>(
+        "Select a completed mono or stereo render for codec preview",
+        juce::File::getSpecialLocation(juce::File::userMusicDirectory),
+        "*.wav;*.aiff;*.aif;*.flac;*.mp3;*.ogg");
+    const auto chooserFlags = juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles;
+    fileChooser->launchAsync(chooserFlags, [this](const juce::FileChooser& chooser) {
+        const auto file = chooser.getResult();
+        if (!file.existsAsFile())
+            return;
+        if (renderVerificationInProgress || audioProcessor.getCodecAuditionMode() != 0)
+        {
+            juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
+                "Codec Preview Unavailable", "Stop the codec preview and wait for any audio analysis to finish first.");
+            return;
+        }
+        const auto cancel = renderVerificationCancelFlag;
+        cancel->store(false, std::memory_order_relaxed);
+        renderVerificationInProgress = true;
+        if (renderVerificationPool == nullptr)
+            renderVerificationPool = std::make_unique<juce::ThreadPool>(1);
+        juce::Component::SafePointer<AIAutoPanAudioProcessorEditor> safeThis(this);
+        renderVerificationPool->addJob([safeThis, cancel, file]() {
+            auto result = aiautopan::prepareCodecAudition(file, cancel.get());
+            if (cancel->load(std::memory_order_relaxed))
+                return;
+            juce::MessageManager::callAsync([safeThis, result = std::move(result)]() mutable {
+                if (safeThis == nullptr)
+                    return;
+                safeThis->renderVerificationInProgress = false;
+                if (!result.data)
+                {
+                    if (!result.cancelled)
+                        juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
+                                                              "Codec Preview Failed", result.error);
+                    return;
+                }
+                const auto message = "Prepared \"" + result.data->fileName + "\""
+                    + (result.data->truncated ? " (first 30 seconds)." : ".")
+                    + "\nUse Codec Preview > Original or Vorbis to listen. The file's sample rate must match the host.";
+                if (!safeThis->audioProcessor.installCodecAudition(std::move(result.data)))
+                {
+                    juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
+                        "Codec Preview Unavailable", "Stop the previous preview and let it fade out before loading another.");
+                    return;
+                }
+                juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::InfoIcon, "Codec Preview Ready", message);
+            });
+        });
+    });
+}
+
+void AIAutoPanAudioProcessorEditor::startCodecAudition(int mode)
+{
+    auto start = [safeThis = juce::Component::SafePointer<AIAutoPanAudioProcessorEditor>(this), mode]() {
+        if (safeThis != nullptr && !safeThis->audioProcessor.setCodecAuditionMode(mode))
+            juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
+                "Codec Preview Unavailable",
+                "Use the master instance at the file's sample rate with reference audition, master preview, AI bypass and offline rendering off.");
+    };
+    if (audioProcessor.getCodecAuditionMode() != 0)
+    {
+        start();
+        return;
+    }
+    const auto options = juce::MessageBoxOptions::makeOptionsOkCancel(
+        juce::MessageBoxIconType::WarningIcon, "Replace Live Output?",
+        "This loops the selected render instead of live plugin output and can be captured in real-time recordings. "
+        "Start at a safe monitor level. Use Stop Codec Preview to return to the mix. "
+        "Offline rendering disables the preview. The host must process audio to hear it.",
+        "Start Preview", "Cancel", this);
+    juce::AlertWindow::showAsync(options, [start](int selection) { if (selection == 1) start(); });
 }
 
 void AIAutoPanAudioProcessorEditor::openRenderedAudioVerificationChooser()
@@ -1697,7 +1807,7 @@ void AIAutoPanAudioProcessorEditor::showRenderedAudioVerificationResult(
     });
 }
 
-void AIAutoPanAudioProcessorEditor::openRenderedAudioComparisonChooser()
+void AIAutoPanAudioProcessorEditor::openRenderedAudioComparisonChooser(bool selectedPassages)
 {
     if (renderVerificationInProgress)
     {
@@ -1716,67 +1826,174 @@ void AIAutoPanAudioProcessorEditor::openRenderedAudioComparisonChooser()
     const auto chooserFlags = juce::FileBrowserComponent::openMode
                             | juce::FileBrowserComponent::canSelectFiles;
     juce::Component::SafePointer<AIAutoPanAudioProcessorEditor> safeThis(this);
-    fileChooser->launchAsync(chooserFlags, [safeThis, chooserFlags, audioExtensions](const juce::FileChooser& beforeChooser) {
+    fileChooser->launchAsync(chooserFlags, [safeThis, chooserFlags, audioExtensions, selectedPassages](const juce::FileChooser& beforeChooser) {
         if (safeThis == nullptr)
             return;
         const auto beforeFile = beforeChooser.getResult();
         if (!beforeFile.existsAsFile())
             return;
 
-        juce::MessageManager::callAsync([safeThis, beforeFile, chooserFlags, audioExtensions]() {
+        juce::MessageManager::callAsync([safeThis, beforeFile, chooserFlags, audioExtensions, selectedPassages]() {
             if (safeThis == nullptr)
                 return;
             safeThis->fileChooser = std::make_unique<juce::FileChooser>(
                 "Select the AFTER render (WAV / AIFF / FLAC / MP3)",
                 beforeFile.getParentDirectory(),
                 audioExtensions);
-            safeThis->fileChooser->launchAsync(chooserFlags, [safeThis, beforeFile](const juce::FileChooser& afterChooser) {
+            safeThis->fileChooser->launchAsync(chooserFlags, [safeThis, beforeFile, selectedPassages](const juce::FileChooser& afterChooser) {
                 if (safeThis == nullptr)
                     return;
                 const auto afterFile = afterChooser.getResult();
                 if (!afterFile.existsAsFile())
                     return;
 
-                const auto snapshot = safeThis->audioProcessor.getUIStateSnapshot();
-                const int targetIndex = std::clamp(
-                    static_cast<int>(safeThis->audioProcessor.getAPVTS().getRawParameterValue("lufsTarget")->load()),
-                    0, static_cast<int>(aiautopan::LoudnessTarget::Count) - 1);
-                const float targetLufs = aiautopan::getLoudnessTargetLufs(
-                    static_cast<aiautopan::LoudnessTarget>(targetIndex));
-                const bool hasPeakCeiling = true;
-                const float peakCeilingDbTp = snapshot.autoMasterEnabled && snapshot.autoMasterProfile.valid
-                    ? snapshot.autoMasterProfile.limiterCeilingDb
-                    : aiautopan::getLoudnessTargetTruePeakDbTp(
-                        static_cast<aiautopan::LoudnessTarget>(targetIndex));
-                const auto cancelFlag = safeThis->renderVerificationCancelFlag;
-                cancelFlag->store(false, std::memory_order_relaxed);
-                safeThis->renderVerificationInProgress = true;
-                if (safeThis->renderVerificationPool == nullptr)
-                    safeThis->renderVerificationPool = std::make_unique<juce::ThreadPool>(1);
-
-                safeThis->renderVerificationPool->addJob(
-                    [safeThis, cancelFlag, beforeFile, afterFile, targetLufs, hasPeakCeiling, peakCeilingDbTp]() {
-                        auto before = aiautopan::RenderVerificationAnalyzer::analyzeFile(
-                            beforeFile, targetLufs, hasPeakCeiling, peakCeilingDbTp, cancelFlag.get());
-                        if (cancelFlag->load(std::memory_order_relaxed))
+                if (!selectedPassages)
+                {
+                    safeThis->startRenderedAudioComparison(beforeFile, afterFile, false, 0.0, 0.0, 0.0);
+                    return;
+                }
+                safeThis->comparisonRangeWindow = std::make_unique<juce::AlertWindow>(
+                    "Compare Selected Passages",
+                    "Enter start positions and a shared duration in seconds. Choose comparable music; "
+                    "the plugin cannot verify that the passages match. Find Match searches within 30 seconds "
+                    "of the approximate after start and accepts durations from 3 to 60 seconds.",
+                    juce::MessageBoxIconType::NoIcon);
+                safeThis->comparisonRangeWindow->addTextEditor("before", "0", "Before start (seconds)");
+                safeThis->comparisonRangeWindow->addTextEditor("after", "0", "After start (seconds)");
+                safeThis->comparisonRangeWindow->addTextEditor("duration", "10", "Duration (seconds)");
+                safeThis->comparisonRangeWindow->addButton("Analyze", 1);
+                safeThis->comparisonRangeWindow->addButton("Find Match...", 2);
+                safeThis->comparisonRangeWindow->addButton("Cancel", 0);
+                safeThis->comparisonRangeWindow->enterModalState(true, juce::ModalCallbackFunction::create(
+                    [safeThis, beforeFile, afterFile](int selection) {
+                        if (safeThis == nullptr || safeThis->comparisonRangeWindow == nullptr)
                             return;
-                        auto after = aiautopan::RenderVerificationAnalyzer::analyzeFile(
-                            afterFile, targetLufs, hasPeakCeiling, peakCeilingDbTp, cancelFlag.get());
-                        if (cancelFlag->load(std::memory_order_relaxed))
-                            return;
-
-                        juce::MessageManager::callAsync(
-                            [safeThis, beforeFile, afterFile, before = std::move(before), after = std::move(after)]() mutable {
-                                if (safeThis == nullptr)
-                                    return;
-                                safeThis->renderVerificationInProgress = false;
-                                safeThis->showRenderedAudioComparisonResult(
-                                    std::move(before), std::move(after), beforeFile, afterFile);
-                            });
-                    });
+                        float beforeStart = 0.0f, afterStart = 0.0f, duration = 0.0f;
+                        const bool valid = parseFiniteNumber(safeThis->comparisonRangeWindow->getTextEditorContents("before"), beforeStart)
+                            && parseFiniteNumber(safeThis->comparisonRangeWindow->getTextEditorContents("after"), afterStart)
+                            && parseFiniteNumber(safeThis->comparisonRangeWindow->getTextEditorContents("duration"), duration)
+                            && beforeStart >= 0.0f && afterStart >= 0.0f && duration >= 3.0f;
+                        juce::MessageManager::callAsync([safeThis, beforeFile, afterFile, selection, valid,
+                                                         beforeStart, afterStart, duration]() {
+                            if (safeThis == nullptr)
+                                return;
+                            safeThis->comparisonRangeWindow.reset();
+                            if (selection != 1 && selection != 2)
+                                return;
+                            if (!valid)
+                            {
+                                juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
+                                    "Invalid Passage", "Enter finite nonnegative start positions and a duration of at least 3 seconds.");
+                                return;
+                            }
+                            if (selection == 2)
+                                safeThis->findRenderedAudioPassage(beforeFile, afterFile, beforeStart, afterStart, duration);
+                            else
+                                safeThis->startRenderedAudioComparison(beforeFile, afterFile, true,
+                                                                      beforeStart, afterStart, duration);
+                        });
+                    }), false);
             });
         });
     });
+}
+
+void AIAutoPanAudioProcessorEditor::findRenderedAudioPassage(
+    juce::File beforeFile, juce::File afterFile, double beforeStart, double afterStart, double duration)
+{
+    if (renderVerificationInProgress)
+    {
+        juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
+            "Passage Matching", "A render analysis or export is already in progress.");
+        return;
+    }
+    const auto cancelFlag = renderVerificationCancelFlag;
+    cancelFlag->store(false, std::memory_order_relaxed);
+    renderVerificationInProgress = true;
+    if (renderVerificationPool == nullptr)
+        renderVerificationPool = std::make_unique<juce::ThreadPool>(1);
+    juce::Component::SafePointer<AIAutoPanAudioProcessorEditor> safeThis(this);
+    renderVerificationPool->addJob([safeThis, cancelFlag, beforeFile, afterFile, beforeStart, afterStart, duration]() {
+        const auto match = aiautopan::findMatchingPassage(
+            beforeFile, afterFile, beforeStart, afterStart, duration, cancelFlag.get());
+        juce::MessageManager::callAsync([safeThis, beforeFile, afterFile, beforeStart, duration, match]() {
+            if (safeThis == nullptr)
+                return;
+            safeThis->renderVerificationInProgress = false;
+            if (!match.valid)
+            {
+                if (!match.cancelled)
+                    juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
+                        "Passage Matching", match.error);
+                return;
+            }
+            const auto options = juce::MessageBoxOptions()
+                .withIconType(juce::MessageBoxIconType::InfoIcon)
+                .withTitle("Suggested Passage")
+                .withMessage("Suggested after start: " + juce::String(match.afterStartSeconds, 1)
+                    + " seconds (0.1-second resolution).\n"
+                    + (match.ambiguous ? "Other positions look similarly plausible. " : "")
+                    + "This is an approximate level-pattern match, not proof of musical correspondence. "
+                      "Check the passages by listening before relying on the comparison.")
+                .withButton("Analyze Suggestion")
+                .withButton("Cancel")
+                .withAssociatedComponent(safeThis.getComponent());
+            juce::AlertWindow::showAsync(options, [safeThis, beforeFile, afterFile, beforeStart, duration, match](int selection) {
+                if (safeThis != nullptr && selection == 1)
+                    safeThis->startRenderedAudioComparison(beforeFile, afterFile, true,
+                                                          beforeStart, match.afterStartSeconds, duration);
+            });
+        });
+    });
+}
+
+void AIAutoPanAudioProcessorEditor::startRenderedAudioComparison(
+    juce::File beforeFile, juce::File afterFile, bool selectedPassages,
+    double beforeStart, double afterStart, double duration)
+{
+    if (renderVerificationInProgress)
+    {
+        juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
+            "Render Comparison", "A render analysis or export is already in progress.");
+        return;
+    }
+    const auto snapshot = audioProcessor.getUIStateSnapshot();
+    const int targetIndex = std::clamp(
+        static_cast<int>(audioProcessor.getAPVTS().getRawParameterValue("lufsTarget")->load()),
+        0, static_cast<int>(aiautopan::LoudnessTarget::Count) - 1);
+    const float targetLufs = aiautopan::getLoudnessTargetLufs(static_cast<aiautopan::LoudnessTarget>(targetIndex));
+    const float peakCeilingDbTp = snapshot.autoMasterEnabled && snapshot.autoMasterProfile.valid
+        ? snapshot.autoMasterProfile.limiterCeilingDb
+        : aiautopan::getLoudnessTargetTruePeakDbTp(static_cast<aiautopan::LoudnessTarget>(targetIndex));
+    const auto cancelFlag = renderVerificationCancelFlag;
+    cancelFlag->store(false, std::memory_order_relaxed);
+    renderVerificationInProgress = true;
+    if (renderVerificationPool == nullptr)
+        renderVerificationPool = std::make_unique<juce::ThreadPool>(1);
+    juce::Component::SafePointer<AIAutoPanAudioProcessorEditor> safeThis(this);
+    renderVerificationPool->addJob(
+        [safeThis, cancelFlag, beforeFile, afterFile, targetLufs, peakCeilingDbTp,
+         selectedPassages, beforeStart, afterStart, duration]() {
+            const aiautopan::RenderAnalysisRange beforeRange { beforeStart, duration };
+            const aiautopan::RenderAnalysisRange afterRange { afterStart, duration };
+            auto before = aiautopan::RenderVerificationAnalyzer::analyzeFile(
+                beforeFile, targetLufs, true, peakCeilingDbTp, cancelFlag.get(),
+                selectedPassages ? &beforeRange : nullptr);
+            if (cancelFlag->load(std::memory_order_relaxed))
+                return;
+            auto after = aiautopan::RenderVerificationAnalyzer::analyzeFile(
+                afterFile, targetLufs, true, peakCeilingDbTp, cancelFlag.get(),
+                selectedPassages ? &afterRange : nullptr);
+            if (cancelFlag->load(std::memory_order_relaxed))
+                return;
+            juce::MessageManager::callAsync(
+                [safeThis, beforeFile, afterFile, before = std::move(before), after = std::move(after)]() mutable {
+                    if (safeThis == nullptr)
+                        return;
+                    safeThis->renderVerificationInProgress = false;
+                    safeThis->showRenderedAudioComparisonResult(std::move(before), std::move(after), beforeFile, afterFile);
+                });
+        });
 }
 
 void AIAutoPanAudioProcessorEditor::showRenderedAudioComparisonResult(
@@ -1994,7 +2211,8 @@ void AIAutoPanAudioProcessorEditor::confirmLinkedUndo(bool redo)
     const auto options = juce::MessageBoxOptions::makeOptionsOkCancel(
         juce::MessageBoxIconType::WarningIcon, action + " Linked Snapshots?",
         "Each linked instance restores its own latest snapshot, which may not belong to the same mix. "
-        "This can overwrite later changes or automation, and delivery is not confirmed. "
+        "This can overwrite later changes or automation. Check Last Linked Undo/Redo Delivery afterward; "
+        "a response does not prove that snapshots belong to the same mix. "
         "Save a project backup before continuing.",
         action + " Linked Snapshots", "Cancel", this);
     juce::Component::SafePointer<AIAutoPanAudioProcessorEditor> safeThis(this);
@@ -2004,11 +2222,216 @@ void AIAutoPanAudioProcessorEditor::confirmLinkedUndo(bool redo)
         safeThis->linkedUndoConfirmationOpen = false;
         if (result != 1)
             return;
-        if (redo)
-            safeThis->audioProcessor.redoLastMixAction();
-        else
-            safeThis->audioProcessor.undoLastMixAction();
+        const bool sent = redo ? safeThis->audioProcessor.redoLastMixAction()
+                               : safeThis->audioProcessor.undoLastMixAction();
+        if (!sent)
+            juce::AlertWindow::showMessageBoxAsync(
+                juce::MessageBoxIconType::WarningIcon, "Linked Undo/Redo Not Sent",
+                "The linked command could not be sent. This instance's local snapshot was not restored. "
+                "Check linked-track synchronization before retrying.");
     });
+}
+
+void AIAutoPanAudioProcessorEditor::confirmProposalHistory(bool redo)
+{
+    if (linkedUndoConfirmationOpen)
+        return;
+    linkedUndoConfirmationOpen = true;
+    const auto action = redo ? juce::String("Redo") : juce::String("Undo");
+    const auto options = juce::MessageBoxOptions::makeOptionsOkCancel(
+        juce::MessageBoxIconType::WarningIcon, action + " Last Track Proposal?",
+        "Only accepting tracks with a matching guarded snapshot can restore it. Tracks respond independently; "
+        "this is not an atomic rollback and automation or edits can race with the restore. "
+        "Save a backup and inspect Proposal Undo/Redo Delivery afterward.",
+        action, "Cancel", this);
+    juce::Component::SafePointer<AIAutoPanAudioProcessorEditor> safeThis(this);
+    juce::AlertWindow::showAsync(options, [safeThis, redo](int result) {
+        if (safeThis == nullptr)
+            return;
+        safeThis->linkedUndoConfirmationOpen = false;
+        if (result != 1)
+            return;
+        if (!safeThis->audioProcessor.sendProposalHistory(redo))
+            juce::AlertWindow::showMessageBoxAsync(
+                juce::MessageBoxIconType::WarningIcon, "Proposal Undo/Redo Not Sent",
+                "The last proposal may have been superseded, delivery or a previous history action may still "
+                "be unconfirmed, or no eligible matching snapshots remain. Nothing was sent.");
+    });
+}
+
+void AIAutoPanAudioProcessorEditor::confirmStopWaitingForProposalHistory()
+{
+    if (linkedUndoConfirmationOpen)
+        return;
+    linkedUndoConfirmationOpen = true;
+    const auto epoch = audioProcessor.getLastProposalHistoryEpoch();
+    const auto options = juce::MessageBoxOptions::makeOptionsOkCancel(
+        juce::MessageBoxIconType::WarningIcon, "Stop Waiting for Proposal Undo/Redo?",
+        "Unconfirmed tracks will be excluded from subsequent history actions for this proposal. Their outcomes remain unknown: "
+        "a restore already in progress may still finish after you stop waiting. This does not undo or cancel it. "
+        "Save a backup and inspect every affected track before continuing.",
+        "Stop Waiting", "Cancel", this);
+    juce::Component::SafePointer<AIAutoPanAudioProcessorEditor> safeThis(this);
+    juce::AlertWindow::showAsync(options, [safeThis, epoch](int result) {
+        if (safeThis == nullptr)
+            return;
+        safeThis->linkedUndoConfirmationOpen = false;
+        if (result != 1)
+            return;
+        if (!safeThis->audioProcessor.stopWaitingForProposalHistory(epoch))
+            juce::AlertWindow::showMessageBoxAsync(
+                juce::MessageBoxIconType::WarningIcon, "Nothing Changed",
+                "There are no pending replies for this command, the command was superseded, or synchronization failed.");
+    });
+}
+
+void AIAutoPanAudioProcessorEditor::confirmStopWaitingForMixDelivery()
+{
+    if (linkedUndoConfirmationOpen)
+        return;
+    const auto epoch = audioProcessor.getLastMixDeliveryEpoch();
+    if (epoch == 0)
+    {
+        juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
+            "Nothing to Stop", "No track proposal has been sent from this instance.");
+        return;
+    }
+    linkedUndoConfirmationOpen = true;
+    const auto options = juce::MessageBoxOptions::makeOptionsOkCancel(
+        juce::MessageBoxIconType::WarningIcon, "Stop Waiting for Track Delivery?",
+        "Unanswered tracks will be marked unconfirmed and excluded from proposal Undo/Redo. "
+        "An undelivered command will not be sent again, but a track may already have received it and may still apply it. "
+        "Its outcome is unknown. Save a backup and inspect each affected track before continuing.",
+        "Stop Waiting", "Cancel", this);
+    juce::Component::SafePointer<AIAutoPanAudioProcessorEditor> safeThis(this);
+    juce::AlertWindow::showAsync(options, [safeThis, epoch](int result) {
+        if (safeThis == nullptr)
+            return;
+        safeThis->linkedUndoConfirmationOpen = false;
+        if (result == 1 && !safeThis->audioProcessor.stopWaitingForMixDelivery(epoch))
+            juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
+                "Nothing Changed", "There are no pending replies for this proposal, it was superseded, or synchronization failed.");
+    });
+}
+
+void AIAutoPanAudioProcessorEditor::editSectionTimeline(const juce::String& initialText, bool useInitialText)
+{
+    if (sectionTimelineWindow != nullptr)
+        return;
+    auto timeline = audioProcessor.getSectionTimeline();
+    if (timeline.count == 0)
+        timeline = audioProcessor.getDetectedSectionTimeline();
+    juce::String rows;
+    for (uint32_t i = 0; i < timeline.count; ++i)
+    {
+        const auto& section = timeline.sections[i];
+        rows << juce::String(section.startPpq, 3) << ", " << juce::String(section.endPpq, 3)
+             << ", " << (section.scene == 0 ? "Drop" : section.scene == 1 ? "Breakdown" : "Buildup") << "\n";
+    }
+    if (useInitialText)
+        rows = initialText;
+    const auto interrupted = audioProcessor.wasSectionTimelineCaptureInterrupted();
+    const auto invalidState = audioProcessor.hasInvalidSectionTimelineState();
+    sectionTimelineWindow = std::make_unique<juce::AlertWindow>(
+        "Edit Section Timeline",
+        "After analyzing on the master, detected boundaries can be edited below. Enter one section per line: "
+        "start beat, end beat, Drop/Breakdown/Buildup. Beats are DAW PPQ "
+        "(quarter notes, starting at 0); ranges must be ordered and not overlap. "
+        "Sync affects all linked instances. Manual Scene Selection overrides the timeline, and "
+        "Section Scene Morph must be enabled. Missing transport position or gaps use automatic detection. "
+        "Timeline scenes update at audio-block boundaries when a render snapshot and host position are available; "
+        "they are not sample-accurate. Offline rendering freezes the latest prepared snapshot. "
+        "Sync and check every linked track before rendering; use DAW automation if a snapshot or host position is unavailable."
+        + juce::String(interrupted ? "\nDetection stopped at a seek, long gap, or section limit; the list is partial." : "")
+        + juce::String(invalidState ? "\nA saved or received timeline was invalid and has been disabled." : "")
+        + juce::String(audioProcessor.hasInvalidSectionTrimState()
+            ? "\nInvalid saved section trims were reset or limited; review the section settings before rendering." : "")
+        + juce::String(timeline.enabled && !audioProcessor.isSectionRenderReady()
+            ? "\nThis instance has no prepared render snapshot yet; allow analysis to update before rendering." : ""),
+        juce::MessageBoxIconType::WarningIcon);
+    sectionTimelineWindow->addTextEditor("sections", rows, "Start beat, end beat, scene");
+    if (auto* editor = sectionTimelineWindow->getTextEditor("sections"))
+    {
+        editor->setMultiLine(true);
+        editor->setReturnKeyStartsNewLine(true);
+        editor->setSize(420, 180);
+    }
+    sectionTimelineWindow->addButton("Sync Timeline", 1);
+    sectionTimelineWindow->addButton("Disable Timeline", 2);
+    sectionTimelineWindow->addButton("Cancel", 0);
+    juce::Component::SafePointer<AIAutoPanAudioProcessorEditor> safeThis(this);
+    sectionTimelineWindow->enterModalState(true, juce::ModalCallbackFunction::create([safeThis](int selection) {
+        if (safeThis == nullptr || safeThis->sectionTimelineWindow == nullptr)
+            return;
+        const auto text = safeThis->sectionTimelineWindow->getTextEditorContents("sections");
+        juce::MessageManager::callAsync([safeThis, selection, text]() {
+            if (safeThis == nullptr)
+                return;
+            safeThis->sectionTimelineWindow.reset();
+            if (selection != 1 && selection != 2)
+                return;
+            aiautopan::SectionTimeline proposed;
+            if (selection == 1)
+            {
+                juce::StringArray lines;
+                lines.addLines(text);
+                bool valid = true;
+                for (auto line : lines)
+                {
+                    if (line.trim().isEmpty())
+                        continue;
+                    juce::StringArray fields;
+                    fields.addTokens(line, ",", "");
+                    float start = 0.0f, end = 0.0f;
+                    if (fields.size() != 3 || proposed.count >= aiautopan::kMaxTimelineSections
+                        || !parseFiniteNumber(fields[0], start) || !parseFiniteNumber(fields[1], end))
+                    {
+                        valid = false;
+                        break;
+                    }
+                    const auto name = fields[2].trim().toLowerCase();
+                    const int scene = name == "drop" ? 0 : name == "breakdown" ? 1 : name == "buildup" ? 2 : -1;
+                    proposed.sections[proposed.count++] = { start, end, scene };
+                }
+                proposed.enabled = true;
+                if (!valid || !aiautopan::isValidSectionTimeline(proposed))
+                {
+                    const auto options = juce::MessageBoxOptions()
+                        .withIconType(juce::MessageBoxIconType::WarningIcon)
+                        .withTitle("Invalid Section Timeline")
+                        .withMessage("Enter 1 to 64 ordered, non-overlapping ranges with finite nonnegative beat "
+                                     "positions and a valid scene. Nothing was changed.")
+                        .withButton("Edit Again")
+                        .withButton("Cancel")
+                        .withAssociatedComponent(safeThis.getComponent());
+                    juce::AlertWindow::showAsync(options, [safeThis, text](int selected) {
+                        if (safeThis != nullptr && selected == 1)
+                            safeThis->editSectionTimeline(text, true);
+                    });
+                    return;
+                }
+            }
+            if (!safeThis->audioProcessor.publishSectionTimeline(proposed))
+            {
+                const auto options = juce::MessageBoxOptions()
+                    .withIconType(juce::MessageBoxIconType::WarningIcon)
+                    .withTitle("Section Timeline Not Sent")
+                    .withMessage("The timeline could not be synchronized. Nothing was changed locally; "
+                                 "check linked-track synchronization and retry.")
+                    .withButton("Edit Again")
+                    .withButton("Cancel")
+                    .withAssociatedComponent(safeThis.getComponent());
+                juce::AlertWindow::showAsync(options, [safeThis, text](int selected) {
+                    if (safeThis != nullptr && selected == 1)
+                        safeThis->editSectionTimeline(text, true);
+                });
+            }
+            else
+                juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::InfoIcon,
+                    "Section Timeline Sent", "The timeline command was sent. Linked instances update asynchronously; "
+                    "delivery is not confirmed. Verify their settings before relying on it.");
+        });
+    }), false);
 }
 
 void AIAutoPanAudioProcessorEditor::startOrReviewMasterMix()
@@ -2091,10 +2514,10 @@ void AIAutoPanAudioProcessorEditor::runBatchStemRenderWithSaveDialog(std::vector
 
     juce::PopupMenu fmtMenu;
     fmtMenu.addSectionHeader("Choose Offline Render Output Format");
-    fmtMenu.addItem(1, "24-Bit WAV (TPDF Noise-Shaped Dither + Exact LUFS)");
-    fmtMenu.addItem(2, "16-Bit CD WAV (TPDF Noise-Shaped Dither + Exact LUFS)");
+    fmtMenu.addItem(1, "24-Bit WAV (TPDF Dither + LUFS Target)");
+    fmtMenu.addItem(2, "16-Bit CD WAV (TPDF Dither + LUFS Target)");
     fmtMenu.addItem(3, "32-Bit IEEE Float WAV (Lossless Studio Archive)");
-    fmtMenu.addItem(4, "24-Bit Lossless FLAC (TPDF Dither + Exact LUFS)");
+    fmtMenu.addItem(4, "24-Bit Lossless FLAC (TPDF Dither + LUFS Target)");
     fmtMenu.addSeparator();
     fmtMenu.addItem(11, "24-Bit WAV + Export Individual AI-Mixed Stems Folder");
     fmtMenu.addItem(14, "24-Bit FLAC + Export Individual AI-Mixed Stems Folder");
@@ -2113,6 +2536,7 @@ void AIAutoPanAudioProcessorEditor::runBatchStemRenderWithSaveDialog(std::vector
             0, static_cast<int>(aiautopan::LoudnessTarget::Count) - 1));
         opts.linearPhaseMaster = audioProcessor.getAPVTS().getRawParameterValue("linearPhaseMaster")->load() > 0.5f;
         opts.refMatchPercent = audioProcessor.getAPVTS().getRawParameterValue("refMatchAmount")->load() * 0.01f;
+        opts.closedLoopPasses = 1;
         opts.exportIndividualStems = exportStems;
         opts.normalizeExactLufs = true;
         opts.tpdfDither = true;
@@ -2287,6 +2711,14 @@ juce::String AIAutoPanAudioProcessorEditor::buildHoverCoachText(const juce::Comp
         return tr("Low-End Weight: Global AI AutoMix sub & kick foundation balance (-4 to +4 dB)",
                   "დაბალი სიხშირის სიმძლავრე: ქიქის და საბ-ბასის გლობალური ბალანსი (-4..+4 dB)")
                + " (" + juce::String(lowEndWeightSlider.getValue(), 1) + " dB)";
+    if (match(sectionLevelStrengthSlider))
+        return tr("Section Evening: how firmly AutoMix evens out measured loudness swings between Drop / Breakdown / Buildup (100% = default, 0% = off)",
+                  "სექციების გათანაბრება: რამდენად მკაცრად არეგულირებს AutoMix სექციებს შორის ხმის სიძლიერის სხვაობას (100% = ნაგულისხმევი, 0% = გამორთული)")
+               + " (" + juce::String(sectionLevelStrengthSlider.getValue(), 0) + "%)";
+    if (match(sectionLevelToleranceSlider))
+        return tr("Section Tolerance: loudness swings smaller than this are left natural, so quiet breakdowns stay quiet (0-6 dB)",
+                  "სექციის ტოლერანტობა: ამაზე მცირე სიძლიერის სხვაობა უცვლელი რჩება, რომ ჩუმი ნაწილები ჩუმად დარჩეს (0-6 dB)")
+               + " (" + juce::String(sectionLevelToleranceSlider.getValue(), 1) + " dB)";
     if (match(linPhaseChToggle))
         return tr("65-Tap Custom Linear-Phase Channel FIR EQ (zero phase-shift curve)",
                   "65-ტაპიანი ხაზოვან-ფაზური არხის FIR ეკვალაიზერი (ფაზის დამახინჯების გარეშე)");
@@ -2576,6 +3008,7 @@ void AIAutoPanAudioProcessorEditor::showPresetsAndMasterMenu(const juce::String&
         refBankMenu.addItem(112, "Load Audio File into Active Reference Slot...");
         refBankMenu.addItem(113, "Clear Active Reference Slot", cachedSnapshot.refLoaded);
         refBankMenu.addItem(2916, "Compare Master Output to Reference...");
+        refBankMenu.addItem(2920, "Compare Selected Audio Passages...", !renderVerificationInProgress);
         referenceMenu.addSubMenu("Reference Bank & Auto-Chorus Loop", refBankMenu);
     }
     const bool linPhaseOn = audioProcessor.getAPVTS().getRawParameterValue("linearPhaseMaster")->load() > 0.5f;
@@ -2598,6 +3031,16 @@ void AIAutoPanAudioProcessorEditor::showPresetsAndMasterMenu(const juce::String&
     advancedMenu.addItem(155, "Headphone Crossfeed & Virtual Monitors (Auto-Bypassed on Bounce)", true, cfOn);
     const bool secMorphOn = audioProcessor.getAPVTS().getRawParameterValue("sectionSceneMorph")->load() > 0.5f;
     advancedMenu.addItem(156, "Section-Aware Scene Morphing (Drop/Break/Build Trims)", true, secMorphOn);
+    {
+        const int selection = std::clamp(static_cast<int>(
+            audioProcessor.getAPVTS().getRawParameterValue("sectionSceneSelection")->load()), 0, 3);
+        juce::PopupMenu sceneMenu;
+        sceneMenu.addItem(2921, "Auto-detected", true, selection == 0);
+        sceneMenu.addItem(2922, "Drop", true, selection == 1);
+        sceneMenu.addItem(2923, "Breakdown", true, selection == 2);
+        sceneMenu.addItem(2924, "Buildup", true, selection == 3);
+        advancedMenu.addSubMenu("Section Scene Selection (this instance)", sceneMenu);
+    }
     advancedMenu.addItem(2918, "Economy Background Analysis (slower updates with editor closed)",
                          true, cachedSnapshot.economyAnalysis);
     advancedMenu.addItem(146, "Reset Manual Spectrum EQ Node Trims (0.0 dB Pure AI)");
@@ -2657,6 +3100,15 @@ void AIAutoPanAudioProcessorEditor::showPresetsAndMasterMenu(const juce::String&
     }
     menu.addItem(76, "Export Mix Engineering Report...");
     menu.addItem(2915, "Last Linked-Track Delivery...");
+    menu.addItem(2937, "Stop Waiting for Track Delivery...");
+    menu.addItem(2925, "Last Linked Undo/Redo Delivery...");
+    menu.addItem(2929, "Undo Last Track Proposal...");
+    menu.addItem(2930, "Redo Last Track Proposal...");
+    menu.addItem(2931, "Proposal Undo/Redo Delivery...");
+    menu.addItem(2932, "Stop Waiting for Proposal Undo/Redo...");
+    menu.addItem(2926, "Undo Last Applied Mix Directive (This Track)...");
+    menu.addItem(2928, "Redo Last Undone Mix Directive (This Track)...");
+    menu.addItem(2927, "Edit and Sync Section Timeline...", !cachedSnapshot.isMasterListening);
     menu.addItem(2917, "Session Diagnostics...");
     menu.addItem(138,
                  renderVerificationInProgress ? "Analyzing Completed Render..." : "Verify Completed Render...",
@@ -2664,6 +3116,17 @@ void AIAutoPanAudioProcessorEditor::showPresetsAndMasterMenu(const juce::String&
     menu.addItem(139,
                  renderVerificationInProgress ? "Comparing Renders..." : "Compare Before/After Renders...",
                  !renderVerificationInProgress);
+    menu.addItem(2919, "Compare Selected Audio Passages...", !renderVerificationInProgress);
+    {
+        juce::PopupMenu codec;
+        const int mode = audioProcessor.getCodecAuditionMode();
+        const bool ready = audioProcessor.hasCodecAudition();
+        codec.addItem(2933, "Prepare Codec Preview...", !renderVerificationInProgress && mode == 0);
+        codec.addItem(2934, "Original", ready, mode == 1);
+        codec.addItem(2935, "Vorbis (nominal 128 kbps)", ready, mode == 2);
+        codec.addItem(2936, "Stop Codec Preview", mode != 0);
+        menu.addSubMenu("Codec Preview", codec);
+    }
     menu.addItem(198, blindAutoMixAb ? "Disable Blind Pre/Post A/B" : "Enable Blind Pre/Post A/B",
                  cachedSnapshot.autoMixAbAvailable, blindAutoMixAb);
     {
@@ -2870,6 +3333,12 @@ void AIAutoPanAudioProcessorEditor::showPresetsAndMasterMenu(const juce::String&
     autoMixModeMenu.addItem(37, "Freeze & Lock AI Mix (Rock-Solid Snapshot)", true, curAutoMixMode == 2);
     assistantMenu.addSubMenu("AutoMix Mode", autoMixModeMenu);
     assistantMenu.addItem(39, "Low-End Lock (Kick <-> Sub/Bass Balance)", true, lowLockOn);
+    {
+        const auto learnedCount = audioProcessor.getLearnedRoleCorrectionCount();
+        assistantMenu.addSeparator();
+        assistantMenu.addItem(2940, "Forget Learned Role Corrections (" + juce::String(static_cast<int>(learnedCount)) + " saved)",
+                              learnedCount > 0);
+    }
     advancedMenu.addSubMenu("Studio Assistants", assistantMenu);
     menu.addSubMenu("Advanced Processing", advancedMenu);
     menu.addSeparator();
@@ -2882,6 +3351,37 @@ void AIAutoPanAudioProcessorEditor::showPresetsAndMasterMenu(const juce::String&
 
     menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&savePresetButton),
                        [this, voxCleanOn, inGuardOn, clashFixOn, autoDocOn, headroomOn, spotOn, deBoomOn, mstrMsOn, voxStackOn, subScOn, intimOn, staticOn, freezeOn, lowLockOn, dynMixOn, pendingTrackChoices](int chosen) {
+                           switch (chosen)
+                           {
+                               case 2929: confirmProposalHistory(false); return;
+                               case 2930: confirmProposalHistory(true); return;
+                               case 2931:
+                                   juce::AlertWindow::showMessageBoxAsync(
+                                       juce::MessageBoxIconType::InfoIcon, "Proposal Undo/Redo Delivery",
+                                       audioProcessor.getLastProposalHistoryDeliveryReport());
+                                   return;
+                               case 2932: confirmStopWaitingForProposalHistory(); return;
+                               case 2933: openCodecAuditionChooser(); return;
+                               case 2934: startCodecAudition(1); return;
+                               case 2935: startCodecAudition(2); return;
+                               case 2936: audioProcessor.stopCodecAudition(); return;
+                               case 2937: confirmStopWaitingForMixDelivery(); return;
+                               case 2940:
+                               {
+                                   const auto options = juce::MessageBoxOptions::makeOptionsOkCancel(
+                                       juce::MessageBoxIconType::QuestionIcon, "Forget Learned Role Corrections",
+                                       "Smartass remembers the roles you correct by hand and uses them to classify similar sounds. "
+                                       "This removes everything it has learned on this computer.",
+                                       "Forget", "Cancel", this);
+                                   juce::Component::SafePointer<AIAutoPanAudioProcessorEditor> safeThis(this);
+                                   juce::AlertWindow::showAsync(options, [safeThis](int result) {
+                                       if (safeThis != nullptr && result == 1)
+                                           safeThis->audioProcessor.resetLearnedRoleCorrections();
+                                   });
+                                   return;
+                               }
+                               default: break;
+                           }
                            auto toggleP = [this](const char* id, bool cur) {
                                if (auto* p = audioProcessor.getAPVTS().getParameter(id))
                                {
@@ -3111,6 +3611,10 @@ void AIAutoPanAudioProcessorEditor::showPresetsAndMasterMenu(const juce::String&
                                juce::AlertWindow::showMessageBoxAsync(
                                    juce::MessageBoxIconType::InfoIcon, "Last Linked-Track Delivery",
                                    audioProcessor.getLastMixDeliveryReport());
+                           else if (chosen == 2925)
+                               juce::AlertWindow::showMessageBoxAsync(
+                                   juce::MessageBoxIconType::InfoIcon, "Last Linked Undo/Redo Delivery",
+                                   audioProcessor.getLastHistoryDeliveryReport());
                            else if (chosen == 2916)
                                juce::AlertWindow::showMessageBoxAsync(
                                    juce::MessageBoxIconType::InfoIcon, "Reference Comparison",
@@ -3123,6 +3627,16 @@ void AIAutoPanAudioProcessorEditor::showPresetsAndMasterMenu(const juce::String&
                                toggleP("economyAnalysis", cachedSnapshot.economyAnalysis);
                            else if (chosen == 138) openRenderedAudioVerificationChooser();
                            else if (chosen == 139) openRenderedAudioComparisonChooser();
+                           else if (chosen == 2919 || chosen == 2920) openRenderedAudioComparisonChooser(true);
+                           else if (chosen >= 2921 && chosen <= 2924)
+                           {
+                               if (auto* p = audioProcessor.getAPVTS().getParameter("sectionSceneSelection"))
+                               {
+                                   p->beginChangeGesture();
+                                   p->setValueNotifyingHost(p->convertTo0to1(static_cast<float>(chosen - 2921)));
+                                   p->endChangeGesture();
+                               }
+                           }
                            else if (chosen == 198)
                            {
                                blindAutoMixAb = !blindAutoMixAb;
@@ -3293,6 +3807,38 @@ void AIAutoPanAudioProcessorEditor::showPresetsAndMasterMenu(const juce::String&
                            else if (chosen == 95) openRemoteMixerOverlay();
                            else if (chosen == 96) confirmLinkedUndo(false);
                            else if (chosen == 283) audioProcessor.undoLastLocalMixAction();
+                           else if (chosen == 2926)
+                           {
+                               const auto result = audioProcessor.undoLastReceivedProposal();
+                               const auto message = result == AIAutoPanAudioProcessor::ProposalUndoResult::Restored
+                                   ? "The latest applied directive's previous snapshot was restored on this track only. "
+                                     "Host automation or subsequent changes may still alter the result."
+                                   : result == AIAutoPanAudioProcessor::ProposalUndoResult::Changed
+                                   ? "The snapshot is no longer the latest local undo entry, or this track's state "
+                                     "has changed since the proposal. Nothing was restored. Normal live analysis can "
+                                     "also change the state; use DAW history or a backup if needed."
+                                   : "No applied directive snapshot is available in this session. Nothing was restored.";
+                               juce::AlertWindow::showMessageBoxAsync(
+                                   result == AIAutoPanAudioProcessor::ProposalUndoResult::Restored
+                                       ? juce::MessageBoxIconType::InfoIcon : juce::MessageBoxIconType::WarningIcon,
+                                   "Undo Applied Directive", message);
+                           }
+                           else if (chosen == 2928)
+                           {
+                               const auto result = audioProcessor.redoLastReceivedProposal();
+                               const auto message = result == AIAutoPanAudioProcessor::ProposalUndoResult::Restored
+                                   ? "The latest guarded directive redo snapshot was restored on this track only. "
+                                     "Host automation or subsequent changes may still alter the result."
+                                   : result == AIAutoPanAudioProcessor::ProposalUndoResult::Changed
+                                   ? "The directive snapshot is no longer the latest local redo entry, or this track's "
+                                     "state has changed since the undo. Nothing was restored."
+                                   : "No guarded directive redo snapshot is available in this session. Nothing was restored.";
+                               juce::AlertWindow::showMessageBoxAsync(
+                                   result == AIAutoPanAudioProcessor::ProposalUndoResult::Restored
+                                       ? juce::MessageBoxIconType::InfoIcon : juce::MessageBoxIconType::WarningIcon,
+                                   "Redo Applied Directive", message);
+                           }
+                           else if (chosen == 2927) editSectionTimeline();
                            else if (chosen == 97) confirmLinkedUndo(true);
                            else if (chosen == 101) applyUiScaleFactor(0.85f, true);
                            else if (chosen == 102) applyUiScaleFactor(1.00f, true);
@@ -3430,7 +3976,10 @@ void AIAutoPanAudioProcessorEditor::timerCallback()
 {
     cachedSnapshot = audioProcessor.getUIStateSnapshot();
     if (mixReviewOverlay.isVisible())
+    {
         mixReviewOverlay.updatePreviewButton();
+        mixReviewOverlay.updateAnalysisNotice(cachedSnapshot);
+    }
     if (cachedSnapshot.loopAnalysisFailed && !loopAnalysisFailureReported)
         juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
             "Loop Analysis Cancelled",
@@ -3440,7 +3989,11 @@ void AIAutoPanAudioProcessorEditor::timerCallback()
     if (cachedSnapshot.standaloneRecordingInterrupted && !standaloneInterruptReported)
         juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
             "Recording Interrupted",
-            "Recording stopped because the source or recording writer could not keep up. The WAV contains only the audio recorded before the interruption.");
+            cachedSnapshot.standaloneRecordingWriteFailed
+                ? "The WAV could not be written or finalized successfully. The file may be incomplete or unusable."
+                : cachedSnapshot.standaloneRecordingRateChanged
+                ? "Recording stopped because the audio-device sample rate changed. The partial WAV was retained."
+                : "Recording stopped because the source or recording writer could not keep up. The WAV contains only the audio recorded before the interruption.");
     standaloneInterruptReported = cachedSnapshot.standaloneRecordingInterrupted;
     if (cachedSnapshot.standaloneReadError && !standaloneReadErrorReported)
         juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
@@ -3661,11 +4214,14 @@ void AIAutoPanAudioProcessorEditor::timerCallback()
                     << (res.exportedStemFilesCount > 0 ? (" (+" + juce::String(res.exportedStemFilesCount) + " individual stems exported)") : "") << "\n"
                     << "Master LUFS : " << juce::String(res.masterIntegratedLufs, 1) << " LUFS-I"
                     << "   |   LRA: " << juce::String(res.masterLoudnessRangeLu, 1) << " LU"
-                    << "   |   True-Peak: " << juce::String(res.masterMaxTruePeakDbTp, 2) << " dBTP";
+                    << "   |   True-Peak: " << juce::String(res.masterMaxTruePeakDbTp, 2) << " dBTP"
+                    << "\n\nMeasured from the exported master. True-peak and loudness targets are not guaranteed.";
         }
         else
         {
-            summary = "Offline Batch Render could not read one or more selected audio files or write output.";
+            summary = res.summaryReport.empty()
+                ? "Offline Batch Render could not read one or more selected audio files or write output."
+                : juce::String(res.summaryReport);
         }
         juce::AlertWindow::showMessageBoxAsync(
             res.success ? juce::MessageBoxIconType::InfoIcon : juce::MessageBoxIconType::WarningIcon,
@@ -4413,6 +4969,7 @@ void AIAutoPanAudioProcessorEditor::resized()
              &mudVacuumSlider, &mudVacuumLabel, &delaySlider, &delayLabel,
              &bassMonoToggle, &bassMonoFreqSlider,
              &vocalForwardSlider, &vocalForwardLabel, &lowEndWeightSlider, &lowEndWeightLabel, &mixStyleBox,
+             &sectionLevelStrengthSlider, &sectionLevelStrengthLabel, &sectionLevelToleranceSlider, &sectionLevelToleranceLabel,
              &aiEqSlider, &aiEqLabel, &aiCompSlider, &aiCompLabel,
              &studioCleanerSlider, &studioCleanerLabel,
              &unmaskSlider, &unmaskLabel, &midSideUnmaskToggle,
@@ -4673,14 +5230,14 @@ void AIAutoPanAudioProcessorEditor::resized()
     }
     else if (activeProTab == 2)
     {
-        // Tab 3: Dynamics (6 ultra-clean columns - zero redundant clutter)
-        const int colW6 = bottom.getWidth() / 6;
+        // Tab 3: Dynamics (8 columns; the last two control how evenly sections are levelled)
+        const int colW6 = bottom.getWidth() / 8;
         auto placeDyn = [&](int idx, juce::Slider& s, juce::Label& l) {
             auto col = bottom.withX(bottom.getX() + idx * colW6).withWidth(colW6);
             l.setVisible(true);
             s.setVisible(true);
             l.setBounds(col.removeFromTop(20));
-            s.setBounds(col.reduced(10, 2));
+            s.setBounds(col.reduced(6, 2));
         };
         placeDyn(0, aiCompSlider, aiCompLabel);
         placeDyn(1, sidechainSlider, sidechainLabel);
@@ -4688,6 +5245,8 @@ void AIAutoPanAudioProcessorEditor::resized()
         placeDyn(3, parallelPunchSlider, parallelPunchLabel);
         placeDyn(4, tightenSlider, tightenLabel);
         placeDyn(5, mixSlider, mixLabel);
+        placeDyn(6, sectionLevelStrengthSlider, sectionLevelStrengthLabel);
+        placeDyn(7, sectionLevelToleranceSlider, sectionLevelToleranceLabel);
     }
     else
     {
@@ -5835,6 +6394,7 @@ AIAutoPanAudioProcessorEditor::MixReviewOverlay::MixReviewOverlay(
 void AIAutoPanAudioProcessorEditor::MixReviewOverlay::refresh()
 {
     choices = editor.audioProcessor.getPendingWholeSongTrackChoices();
+    updateAnalysisNotice(editor.audioProcessor.getUIStateSnapshot());
     const auto selectedCount = std::count_if(choices.begin(), choices.end(),
         [](const auto& choice) { return choice.included; });
     const bool hasMaster = editor.audioProcessor.hasPendingAutoMasterProposal();
@@ -5861,6 +6421,20 @@ void AIAutoPanAudioProcessorEditor::MixReviewOverlay::refresh()
     selectedRowsChanged(trackList.getSelectedRow());
     trackList.repaint();
     repaint();
+}
+
+void AIAutoPanAudioProcessorEditor::MixReviewOverlay::updateAnalysisNotice(
+    const AIAutoPanAudioProcessor::UIStateSnapshot& snapshot)
+{
+    const auto text = !snapshot.analysisChangeCheckAvailable
+        ? "Analysis change check unavailable. Review diagnostics before applying."
+        : snapshot.analysisChangesDetected
+            ? "Observed settings changed since analysis. Consider reanalyzing."
+            : "After applying, check Last Linked-Track Delivery for each track's response.";
+    summaryLabel.setText(text, juce::dontSendNotification);
+    summaryLabel.setColour(juce::Label::textColourId,
+                           !snapshot.analysisChangeCheckAvailable || snapshot.analysisChangesDetected
+                               ? kWarnAmber : kTextMuted);
 }
 
 void AIAutoPanAudioProcessorEditor::MixReviewOverlay::updatePreviewButton()

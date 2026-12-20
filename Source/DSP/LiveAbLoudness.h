@@ -210,7 +210,7 @@ public:
         }
         if (current == State::Finishing)
         {
-            const float lufs = meter.getLatestFeatures().integratedLufs;
+            const float lufs = meter.getAudioThreadFeatures().integratedLufs;
             const bool valid = capturedSamples >= static_cast<int64_t>(sampleRate * 3.0)
                             && activeSamples >= static_cast<int64_t>(sampleRate * 3.0)
                             && std::isfinite(lufs) && lufs > -65.0f;

@@ -1,9 +1,13 @@
 #pragma once
 
 #include "AudioFeatures.h"
+#include "RoleLearning.h"
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
+#include <initializer_list>
+#include <string_view>
 
 namespace aiautopan
 {
@@ -26,7 +30,7 @@ public:
     static constexpr int kInputDim = 12;
     static constexpr int kNumClasses = 13; // 13 instrument roles (MasterBus is user-selected)
 
-    ClassificationResult classify(const AudioFeatures& f) const noexcept
+    ClassificationResult classify(const AudioFeatures& f, std::string_view trackName = {}) const noexcept
     {
         ClassificationResult result;
         if (!f.isActive)
@@ -36,22 +40,8 @@ public:
             return result;
         }
 
-        const float stereoWidth = std::clamp(1.0f - std::max(0.0f, f.stereoCorrelation), 0.0f, 1.0f);
-
-        const std::array<float, kInputDim> x = {
-            f.bandEnergies[0],
-            f.bandEnergies[1],
-            f.bandEnergies[2],
-            f.bandEnergies[3],
-            f.bandEnergies[4],
-            f.bandEnergies[5],
-            f.bandEnergies[6],
-            f.bandEnergies[7],
-            f.centroidNorm,
-            f.flatness,
-            f.transientRatio,
-            stereoWidth
-        };
+        const std::array<float, kInputDim> x = extractFeatureVector(f);
+        const float stereoWidth = x[11];
 
         std::array<float, kNumClasses> logits {};
         float maxLogit = -1e9f;
@@ -79,7 +69,26 @@ public:
                 logit += 0.30f;
 
             logits[static_cast<size_t>(c)] = logit;
+        }
+
+        // The user's own past corrections pull similar-sounding material toward the corrected role.
+        if (learned != nullptr && !learned->empty())
+        {
+            std::array<float, kNumClasses> bonus {};
+            learned->accumulateLogitBonus(x, featureWeights, bonus);
+            for (int c = 0; c < kNumClasses; ++c)
+                logits[static_cast<size_t>(c)] += bonus[static_cast<size_t>(c)];
+        }
+        for (const float logit : logits)
             maxLogit = std::max(maxLogit, logit);
+
+        const int nameHint = roleHintFromTrackName(trackName);
+        if (nameHint >= 0)
+        {
+            const size_t hintIndex = static_cast<size_t>(nameHint);
+            const float audioGap = maxLogit - logits[hintIndex];
+            if (audioGap < 0.9f)
+                logits[hintIndex] += 0.45f * (1.0f - audioGap / 0.9f);
         }
 
         float expSum = 0.0f;
@@ -92,14 +101,19 @@ public:
 
         int bestIdx = 0;
         float bestProb = -1.0f;
+        float secondProb = 0.0f;
         for (int c = 0; c < kNumClasses; ++c)
         {
             result.probabilities[static_cast<size_t>(c)] /= (expSum + 1e-12f);
-            if (result.probabilities[static_cast<size_t>(c)] > bestProb)
+            const float probability = result.probabilities[static_cast<size_t>(c)];
+            if (probability > bestProb)
             {
-                bestProb = result.probabilities[static_cast<size_t>(c)];
+                secondProb = std::max(bestProb, 0.0f);
+                bestProb = probability;
                 bestIdx = c;
             }
+            else if (probability > secondProb)
+                secondProb = probability;
         }
 
         // v32.1: Damp confidence during low-level decay tails so roles don't flip on reverb tails
@@ -107,14 +121,101 @@ public:
         {
             const float tailScale = std::clamp((f.rmsDb + 60.0f) / 12.0f, 0.15f, 1.0f);
             bestProb *= tailScale;
+            secondProb *= tailScale;
         }
 
         result.role = static_cast<InstrumentRole>(bestIdx);
         result.confidence = bestProb;
+        result.margin = std::max(0.0f, bestProb - secondProb);
         return result;
     }
 
+    // Classifier inputs; also the key under which user role corrections are remembered.
+    static std::array<float, kInputDim> extractFeatureVector(const AudioFeatures& f) noexcept
+    {
+        const float stereoWidth = std::clamp(1.0f - std::max(0.0f, f.stereoCorrelation), 0.0f, 1.0f);
+        return {
+            f.bandEnergies[0], f.bandEnergies[1], f.bandEnergies[2], f.bandEnergies[3],
+            f.bandEnergies[4], f.bandEnergies[5], f.bandEnergies[6], f.bandEnergies[7],
+            f.centroidNorm, f.flatness, f.transientRatio, stereoWidth
+        };
+    }
+
+    // The learned centre of each output class; exposed so tests can check separability.
+    static const std::array<float, kInputDim>& prototypeFor(int classIndex) noexcept
+    {
+        return prototypes[static_cast<size_t>(std::clamp(classIndex, 0, kNumClasses - 1))];
+    }
+
+    // The store must outlive the classifier and only change while classification is not running.
+    void setLearnedCorrections(const RoleCorrectionStore* store) noexcept { learned = store; }
+
+    static int roleHintFromTrackName(std::string_view trackName) noexcept
+    {
+        const auto has = [trackName](std::initializer_list<std::string_view> tokens) {
+            for (const auto token : tokens)
+            {
+                size_t pos = 0;
+                while (pos < trackName.size())
+                {
+                    while (pos < trackName.size()
+                           && !std::isalnum(static_cast<unsigned char>(trackName[pos])))
+                        ++pos;
+                    const size_t start = pos;
+                    while (pos < trackName.size()
+                           && std::isalnum(static_cast<unsigned char>(trackName[pos])))
+                        ++pos;
+                    if (pos - start != token.size())
+                        continue;
+                    bool equal = true;
+                    for (size_t i = 0; i < token.size(); ++i)
+                    {
+                        const auto ch = static_cast<unsigned char>(trackName[start + i]);
+                        if (std::tolower(ch) != token[i])
+                        {
+                            equal = false;
+                            break;
+                        }
+                    }
+                    if (equal)
+                        return true;
+                }
+            }
+            return false;
+        };
+
+        int candidate = -1;
+        const auto consider = [&candidate](bool matched, InstrumentRole role) {
+            if (!matched)
+                return true;
+            const int roleIndex = static_cast<int>(role);
+            if (candidate >= 0 && candidate != roleIndex)
+                return false;
+            candidate = roleIndex;
+            return true;
+        };
+
+        if (!consider(has({ "kick" }), InstrumentRole::Kick)
+            || !consider(has({ "sub", "808" }), InstrumentRole::Sub808)
+            || !consider(has({ "bass", "reese" }), InstrumentRole::BassReese)
+            || !consider(has({ "vocal", "vox", "voice", "singer", "choir" }), InstrumentRole::VocalLead)
+            || !consider(has({ "snare", "clap" }), InstrumentRole::SnareClap)
+            || !consider(has({ "pluck", "arp", "arpeggio" }), InstrumentRole::PluckArp)
+            || !consider(has({ "supersaw", "synth" }), InstrumentRole::SupersawChords)
+            || !consider(has({ "hat", "hihat", "cymbal" }), InstrumentRole::HiHatPerc)
+            || !consider(has({ "pad", "riser", "ambience", "fx" }), InstrumentRole::PadFXRiser)
+            || !consider(has({ "piano", "keys" }), InstrumentRole::PianoKeys)
+            || !consider(has({ "guitar", "gtr" }), InstrumentRole::Guitar)
+            || !consider(has({ "strings", "brass", "horns" }), InstrumentRole::StringsBrass)
+            || !consider(has({ "drum", "drums", "percussion", "perc" }), InstrumentRole::DrumLoop))
+            return -1;
+
+        return candidate;
+    }
+
 private:
+    const RoleCorrectionStore* learned = nullptr;
+
     static constexpr float kSigmaSq = 0.13f;
 
     static constexpr std::array<float, kInputDim> featureWeights = {

@@ -1,7 +1,9 @@
 #pragma once
 
 #include "AudioFeatures.h"
+#include "DynamicMasking.h"
 #include "MixBusIPC.h"
+#include "SectionAutomation.h"
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -398,24 +400,19 @@ struct SolverSettings
     float refPlr = 7.5f;
 
     // v50.0 / v51.0 Advanced AutoMix & Cross-Track Intelligence
-    struct SectionSongStats
-    {
-        float rmsRatio[3] = { 1.0f, 1.0f, 1.0f };   // Relative to track overall RMS (0=Drop, 1=Breakdown, 2=Buildup)
-        float activeFrac[3] = { 0.0f, 0.0f, 0.0f }; // Fraction of listening time active in section
-        int activeFrames = 0;
-        int sectionFrames[3] = {};
-        float sectionBands24[3][kNumBands24] = {};  // v52.0: Per-section 24-band spectral profile
-        float integratedLufs = -70.0f;              // v52.0: Gated integrated track LUFS-I
-    };
-
+    using SectionSongStats = ::aiautopan::SectionSongStats;
     bool dynamicAutoMixMode = false;       // false = Static Mix Lock (default), true = Dynamic Section/Spotlight AutoMix
     bool stereoTwinPairMirror = true;      // Mirror L/R double-tracked pairs symmetrically in stereo field
     bool busHierarchyAware = true;         // Reduce duplicate child-track crush/sat when feeding an active Group Bus
+    bool groupAwareMasking = true;         // Ease masking cuts between layers of the same stem family
+    float intraGroupMaskingRelief = 0.25f; // [0..0.5] How much those within-family cuts are reduced
     std::vector<float> coOccurrenceMatrix; // Optional N*N [0..1] concurrent playback weights (sorted by instanceId)
     std::vector<std::array<float, kNumBands24>> concurrentBandOverlap; // Conditional mean while each pair is active
     std::vector<SectionSongStats> sectionStats; // v51.0: Optional per-track section telemetry from song listening
     float vocalForwardDb = 0.0f;           // v51.0: [-4..+4 dB] Producer Lead/Vocal balance bias
     float lowEndWeightDb = 0.0f;           // v51.0: [-4..+4 dB] Producer Kick/Bass low-end bias
+    float sectionLevelStrength = 1.0f;     // [0..1.5] How firmly measured section-level swings are evened out (1 = default)
+    float sectionLevelToleranceDb = 0.0f;  // [0..6 dB] Section loudness swings inside this window are left alone
     bool mixAnalogConsoleMode = false;     // v51.0: Unified Mix Style (false = Clean Transparent, true = Analog Console)
     double bpm = 128.0;                    // v56.0: Host BPM for rhythmic compressor release & tail sync
 };
@@ -1663,7 +1660,10 @@ public:
                     continue;
 
                 const float panDist = std::abs(pan[selfIdx] - pan[j]);
-                const float spatialProx = (0.35f + 0.65f * std::exp(-(panDist * panDist) / (2.0f * 0.55f * 0.55f))) * cOcc;
+                const float groupScale = settings.groupAwareMasking
+                    ? intraGroupMaskingScale(self.role, tracks[j].role, settings.intraGroupMaskingRelief)
+                    : 1.0f;
+                const float spatialProx = (0.35f + 0.65f * std::exp(-(panDist * panDist) / (2.0f * 0.55f * 0.55f))) * cOcc * groupScale;
                 const float priWeight = std::clamp(0.45f + 0.12f * static_cast<float>(otherPri - selfPri), 0.35f, 1.2f);
                 const float maxCutDb = settings.naturalUnmaskEnabled ? -3.2f : -6.0f;
                 const float cutSlope = settings.naturalUnmaskEnabled ? -3.8f : -5.5f;
@@ -1684,13 +1684,23 @@ public:
 
                 // v42.0: 24-Band (1/3-Octave) Surgical Dynamic Spectral Unmasking
                 const float surgMaxCutDb = settings.naturalUnmaskEnabled ? -4.0f : -5.5f;
+                std::array<float, kNumBands24> pairOverlap24 {};
+                if (settings.concurrentBandOverlap.size() == n * n)
+                {
+                    pairOverlap24 = settings.concurrentBandOverlap[selfIdx * n + j];
+                }
+                else
+                {
+                    for (int b24 = 0; b24 < kNumBands24; ++b24)
+                    {
+                        const size_t band = static_cast<size_t>(b24);
+                        pairOverlap24[band] = std::sqrt(std::max(
+                            0.0f, self.bands24[band] * tracks[j].bands24[band]));
+                    }
+                }
                 for (int b24 = 0; b24 < kNumBands24; ++b24)
                 {
-                    const float sE24 = self.bands24[static_cast<size_t>(b24)];
-                    const float oE24 = tracks[j].bands24[static_cast<size_t>(b24)];
-                    const float clash24 = settings.concurrentBandOverlap.size() == n * n
-                        ? settings.concurrentBandOverlap[selfIdx * n + j][static_cast<size_t>(b24)]
-                        : std::sqrt(std::max(0.0f, sE24 * oE24));
+                    const float clash24 = spreadMaskingOverlap(pairOverlap24, static_cast<size_t>(b24));
                     if (clash24 > 0.035f)
                     {
                         float dip24 = -10.5f * unmaskScale * priWeight * spatialProx * (clash24 - 0.025f);
@@ -3492,10 +3502,21 @@ public:
         const auto panSol = solve(songTracks, songTracks.front().instanceId, optSettings);
 
         // 2. Compute song-wide reference loudness (anchored to Kick / Sub / Lead)
+        const auto gainLevelFor = [&](size_t index) noexcept {
+            const float base = perceptualLevelDb(songTracks[index]);
+            if (index >= masterSettings.sectionStats.size())
+                return base;
+            const auto& stats = masterSettings.sectionStats[index];
+            if (stats.activeFrames < 75 || !std::isfinite(stats.integratedLufs)
+                || stats.integratedLufs <= -60.0f || stats.integratedLufs > 0.0f)
+                return base;
+            return base + 0.45f * std::clamp(stats.integratedLufs - base, -6.0f, 6.0f);
+        };
         float refDbSum = 0.0f, refW = 0.0f;
         bool hasKick = false;
-        for (const auto& t : songTracks)
+        for (size_t i = 0; i < songTracks.size(); ++i)
         {
+            const auto& t = songTracks[i];
             if (t.role == InstrumentRole::MasterBus || !t.isActive)
                 continue;
             if (t.role == InstrumentRole::Kick || t.role == InstrumentRole::DrumLoop || t.role == InstrumentRole::DrumBus)
@@ -3503,7 +3524,7 @@ public:
             if (t.rmsDb > -52.0f)
             {
                 const auto& rp = getRoleProfile(t.role);
-                const float impliedRef = perceptualLevelDb(t) - rp.targetRelDb;
+                const float impliedRef = gainLevelFor(i) - rp.targetRelDb;
                 const float w = (rp.priority >= 8) ? 2.5f : 1.0f;
                 refDbSum += impliedRef * w;
                 refW += w;
@@ -3618,9 +3639,7 @@ public:
             const float trackAvgCoOcc = (activePeers > 0) ? std::clamp(coSum / static_cast<float>(activePeers), 0.15f, 1.0f) : 1.0f;
 
             // Exact whole-song gain staging + anti-overlap trim + v52.0 LUFS-I & Crest-Aware Auto-Gain
-            const bool hasSecTelemetryEarly = (i < masterSettings.sectionStats.size());
-            const SolverSettings::SectionSongStats secStEarly = hasSecTelemetryEarly ? masterSettings.sectionStats[i] : SolverSettings::SectionSongStats {};
-            if (t.isActive && t.rmsDb > -52.0f)
+            if (t.isActive && t.rmsDb > -65.0f)
             {
                 const float priTrimDb = (t.userPriority == 1) ? 1.2f : (t.userPriority == 3 ? -2.5f : 0.0f);
                 const float overlapDuckDb = (masterSettings.antiOverlapGainEnabled && maxHigherOverlap > 0.35f)
@@ -3628,10 +3647,7 @@ public:
                     : 0.0f;
                 const float crestOffsetDb = (t.dynamicRangePlr > 13.0f) ? 0.8f
                                           : (t.dynamicRangePlr < 6.0f ? -0.8f : 0.0f);
-                const float baseLvlDb = perceptualLevelDb(t);
-                const float trackLvlDb = (hasSecTelemetryEarly && secStEarly.integratedLufs > -60.0f)
-                    ? (0.55f * baseLvlDb + 0.45f * secStEarly.integratedLufs)
-                    : baseLvlDb;
+                const float trackLvlDb = gainLevelFor(i);
                 const float desiredDb = mixRefDb + rp.targetRelDb + priTrimDb + overlapDuckDb + crestOffsetDb;
                 d.assignedGainDb = std::clamp(desiredDb - trackLvlDb, -10.5f, 10.5f);
             }
@@ -3831,7 +3847,7 @@ public:
                     fullPostEqShiftDb -= (t.bandEnergies[0] * h0 + t.bandEnergies[1] * h1 * 0.6f) * 5.5f;
                 }
                 fullPostEqShiftDb = std::clamp(fullPostEqShiftDb, -7.5f, 4.5f);
-                if (t.isActive && t.rmsDb > -52.0f)
+                if (t.isActive && t.rmsDb > -65.0f)
                 {
                     // v61.0: K-weighted LUFS skew + Crest-aware headroom pre-trim
                     const float lufsSkewDb = (t.integratedLufs > -55.0f)
@@ -3851,76 +3867,21 @@ public:
             d.assignedCompMix = trackSol.aiCompMix;
 
             // v51.0 Whole-Song Per-Section Automation (0=Drop, 1=Breakdown, 2=Buildup)
-            d.hasSectionAutomation = 1;
-            const bool hasSecTelemetry = (i < masterSettings.sectionStats.size());
-            const SolverSettings::SectionSongStats secSt = hasSecTelemetry ? masterSettings.sectionStats[i] : SolverSettings::SectionSongStats {};
-
-            // Drop (sec 0): forward punch & crisp focus
-            d.sectionGainTrimDb[0]  = (isLowAnchor || isLeadOrVox) ? 0.35f : 0.0f;
-            d.sectionDepthTrim[0]   = (!isLowAnchor && d.depthAmount > 15.0f) ? -0.06f : 0.0f;
-            d.sectionWidthTrim[0]   = (!isLowAnchor && !isLeadOrVox && trackAvgCoOcc > 0.45f && d.widthAmount > 48.0f) ? -0.05f : 0.0f;
-            d.sectionEq6TrimDb[0][2] = (!isLowAnchor && !isLeadOrVox) ? -0.45f : 0.0f;
-            d.sectionEq6TrimDb[0][4] = isLeadOrVox ? 0.35f : 0.0f;
-
-            // Breakdown (sec 1): open lush ambient depth & calm intense breakdown build-ups
-            float brkGain = (!isLowAnchor && masterSettings.intimacyCurveEnabled)
-                ? (isLeadOrVox ? 0.45f : -1.10f)
-                : 0.0f;
-            if (hasSecTelemetry && secSt.activeFrac[1] > 0.05f && secSt.activeFrac[0] > 0.05f &&
-                secSt.rmsRatio[1] > secSt.rmsRatio[0] * 1.25f)
             {
-                brkGain = std::clamp(brkGain - 0.85f, -2.5f, 1.5f);
+                SectionAutomationContext sectionCtx;
+                sectionCtx.isLowAnchor = isLowAnchor;
+                sectionCtx.isBassFamily = isBassFamily;
+                sectionCtx.isLeadOrVox = isLeadOrVox;
+                sectionCtx.intimacyCurveEnabled = masterSettings.intimacyCurveEnabled;
+                sectionCtx.dynamicAutoMixMode = masterSettings.dynamicAutoMixMode;
+                sectionCtx.userPriority = t.userPriority;
+                sectionCtx.trackAvgCoOcc = trackAvgCoOcc;
+                sectionCtx.levelStrength = masterSettings.sectionLevelStrength;
+                sectionCtx.levelToleranceDb = masterSettings.sectionLevelToleranceDb;
+                applySectionAutomation(d, sectionCtx,
+                                       i < masterSettings.sectionStats.size() ? &masterSettings.sectionStats[i] : nullptr,
+                                       t.bands24);
             }
-            d.sectionGainTrimDb[1]  = brkGain;
-            d.sectionDepthTrim[1]   = isLowAnchor ? 0.0f : 0.14f;
-            d.sectionWidthTrim[1]   = isLowAnchor ? 0.0f : 0.10f;
-            d.sectionEq6TrimDb[1][5] = (!isLowAnchor && !isLeadOrVox) ? -0.75f : 0.0f;
-
-            // Buildup (sec 2): disciplined pre-drop clearance & subtle low-end contraction for Drop impact
-            d.sectionGainTrimDb[2]  = (!isLowAnchor && !isLeadOrVox && t.userPriority >= 2) ? -0.55f : 0.0f;
-            d.sectionDepthTrim[2]   = 0.0f;
-            d.sectionWidthTrim[2]   = (!isLowAnchor) ? -0.06f : 0.0f;
-            d.sectionEq6TrimDb[2][0] = (!isLowAnchor && !isLeadOrVox) ? -0.75f : 0.0f;
-            d.sectionEq6TrimDb[2][1] = (!isLowAnchor && !isLeadOrVox) ? -0.45f : 0.0f;
-            d.sectionEq6TrimDb[2][0] = (!isLowAnchor && !isBassFamily && !isLeadOrVox) ? -0.85f : 0.0f;
-
-            // Gently compensate measured section-level changes only when there is enough audio.
-            if (hasSecTelemetry && masterSettings.dynamicAutoMixMode)
-            {
-                for (int sec = 0; sec < 3; ++sec)
-                {
-                    if (secSt.sectionFrames[sec] < 50 || secSt.activeFrac[sec] < 0.05f)
-                        continue;
-                    const float ratio = std::clamp(secSt.rmsRatio[sec], 0.25f, 3.0f);
-                    const float correction = std::clamp(-5.0f * std::log10(ratio), -1.2f, 1.2f);
-                    d.sectionGainTrimDb[sec] = std::clamp(d.sectionGainTrimDb[sec] + correction, -2.0f, 2.0f);
-                }
-            }
-
-            // v52.0: Per-section 24-band spectral unmasking trim (adapts Drop/Breakdown/Buildup mud & presence)
-            if (hasSecTelemetry && !isLowAnchor)
-            {
-                for (int sec = 0; sec < 3; ++sec)
-                {
-                    if (secSt.activeFrac[sec] <= 0.05f)
-                        continue;
-                    float secMud = 0.0f, secPres = 0.0f, baseMud = 0.0f, basePres = 0.0f;
-                    for (int b = 10; b <= 13; ++b) { secMud += secSt.sectionBands24[sec][b]; baseMud += t.bands24[static_cast<size_t>(b)]; }
-                    for (int b = 19; b <= 21; ++b) { secPres += secSt.sectionBands24[sec][b]; basePres += t.bands24[static_cast<size_t>(b)]; }
-                    if (secMud > 0.14f && secMud > baseMud * 1.15f && !isLeadOrVox)
-                        d.sectionEq6TrimDb[sec][2] = std::clamp(d.sectionEq6TrimDb[sec][2] - (secMud - 0.14f) * 4.0f, -2.5f, 1.5f);
-                    if (secPres > 0.16f && secPres > basePres * 1.15f && !isLeadOrVox && t.userPriority >= 2)
-                        d.sectionEq6TrimDb[sec][4] = std::clamp(d.sectionEq6TrimDb[sec][4] - (secPres - 0.16f) * 3.5f, -2.0f, 1.5f);
-                }
-            }
-
-            // v53.0: Per-section Compressor Threshold & Reverb/Delay Tail scaling
-            d.sectionCompThreshTrimDb[0] = -1.0f;  // Drop: tighter glue
-            d.sectionCompThreshTrimDb[1] = 1.5f;   // Breakdown: open natural sustain
-            d.sectionCompThreshTrimDb[2] = -0.4f;  // Buildup: controlled tension
-            d.sectionTailScale[0] = 0.88f;
-            d.sectionTailScale[1] = 1.18f;
-            d.sectionTailScale[2] = 0.80f;
 
             // v53.0: Reference Per-Band Crest & Punch Matching
             if (std::abs(refCrestDiffDb) > 1.2f && !isLowAnchor)
@@ -4501,7 +4462,8 @@ public:
     // v26.2: Plain-English AutoMix Action Report summarizing every change made across all tracks
     static std::string buildAutoMixReport(const std::vector<MixTrackSnapshot>& tracks,
                                           const std::vector<SharedTrackDirective>& directives,
-                                          const std::string& actionTitle)
+                                          const std::string& actionTitle,
+                                          bool liveInstanceReport = true)
     {
         if (directives.empty())
             return "No tracks were linked when " + actionTitle + " ran.";
@@ -4564,7 +4526,14 @@ public:
             }
         }
         if (directives.front().staticMixLock != 0)
-            r += "\nPsychoacoustic 3D Space (ITD + Head-Shadow + Early Reflections): Active\nLive AutoMix disabled -> Static Mix locked & auto-saved to Documents\\SmartassVST.";
+        {
+            // Offline renders neither save to Documents nor enable the live room model.
+            if (liveInstanceReport)
+                r += "\nPsychoacoustic 3D Space (ITD + Head-Shadow + Early Reflections): Active\n"
+                     "Live AutoMix disabled -> Static Mix locked & auto-saved to Documents\\SmartassVST.";
+            else
+                r += "\nStatic mix: live AutoMix is not used in offline renders.";
+        }
         return r;
     }
 

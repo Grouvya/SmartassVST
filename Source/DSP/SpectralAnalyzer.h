@@ -8,6 +8,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdint>
 #if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
   #include <emmintrin.h>
   #define SMARTASS_HAS_SSE2 1
@@ -15,6 +16,62 @@
 
 namespace aiautopan
 {
+
+template <typename T>
+class AnalyzerSnapshot
+{
+public:
+    static_assert(std::atomic<int>::is_always_lock_free);
+
+    void publish(const T& value) noexcept
+    {
+        const int current = published.load(std::memory_order_acquire);
+        for (int i = 0; i < static_cast<int>(slots.size()); ++i)
+        {
+            if (i == current)
+                continue;
+            int free = 0;
+            if (slots[static_cast<size_t>(i)].users.compare_exchange_strong(
+                    free, -1, std::memory_order_acquire, std::memory_order_relaxed))
+            {
+                slots[static_cast<size_t>(i)].value = value;
+                slots[static_cast<size_t>(i)].users.store(0, std::memory_order_release);
+                published.store(i, std::memory_order_release);
+                return;
+            }
+        }
+    }
+
+    T read() const noexcept
+    {
+        for (;;)
+        {
+            const int index = published.load(std::memory_order_acquire);
+            auto& slot = slots[static_cast<size_t>(index)];
+            int users = slot.users.load(std::memory_order_relaxed);
+            while (users >= 0)
+            {
+                if (slot.users.compare_exchange_weak(users, users + 1,
+                                                    std::memory_order_acquire,
+                                                    std::memory_order_relaxed))
+                {
+                    T result = slot.value;
+                    slot.users.fetch_sub(1, std::memory_order_release);
+                    return result;
+                }
+            }
+        }
+    }
+
+private:
+    struct Slot
+    {
+        T value {};
+        mutable std::atomic<int> users { 0 };
+    };
+    std::array<Slot, 3> slots {};
+    std::atomic<int> published { 0 };
+};
 
 /**
  * Lock-free real-time spectral & temporal audio feature extractor.
@@ -63,6 +120,11 @@ public:
         tpHistL.fill(0.0f);
         tpHistR.fill(0.0f);
         resetIntegratedAndTruePeak();
+        requestedAnalysisPeakEpoch.store(0, std::memory_order_relaxed);
+        publishedAnalysisPeakEpoch.store(0, std::memory_order_relaxed);
+        analysisPeakLinear.store(0.0f, std::memory_order_relaxed);
+        activeAnalysisPeakEpoch = 0;
+        analysisPeakWarmup = 0;
         lowPolarityAcc = 0.0f;
         lowLpState = 0.0f;
         rmsBlockCount = 0;
@@ -90,8 +152,22 @@ public:
 
     void resetIntegratedAndTruePeak() noexcept
     {
-        heldMaxTruePeakLin.store(0.0f, std::memory_order_relaxed);
         resetLoudnessRequested.store(true, std::memory_order_relaxed);
+    }
+
+    void startAnalysisPeakCapture(uint32_t epoch) noexcept
+    {
+        requestedAnalysisPeakEpoch.store(epoch, std::memory_order_release);
+    }
+
+    float getAnalysisPeakDb(uint32_t& epoch) const noexcept
+    {
+        const auto first = publishedAnalysisPeakEpoch.load(std::memory_order_acquire);
+        const float peak = analysisPeakLinear.load(std::memory_order_relaxed);
+        epoch = publishedAnalysisPeakEpoch.load(std::memory_order_acquire);
+        if (first != epoch)
+            epoch = 0;
+        return peak > 1.0e-6f ? 20.0f * std::log10(peak) : -90.0f;
     }
 
     // Call from processBlock (audio thread, lock-free, no allocations)
@@ -100,6 +176,15 @@ public:
         if (left == nullptr || numSamples <= 0)
             return;
 
+        const auto requestedEpoch = requestedAnalysisPeakEpoch.load(std::memory_order_acquire);
+        if (requestedEpoch != activeAnalysisPeakEpoch)
+        {
+            activeAnalysisPeakEpoch = requestedEpoch;
+            analysisPeakLinear.store(0.0f, std::memory_order_relaxed);
+            analysisPeakWarmup = 11;
+            publishedAnalysisPeakEpoch.store(requestedEpoch, std::memory_order_release);
+        }
+
         if (resetLoudnessRequested.exchange(false, std::memory_order_relaxed))
         {
             lufsRingWrite = 0;
@@ -107,15 +192,22 @@ public:
             lufsBlockKAccum = 0.0;
             lufsBlockSamples = 0;
             lufsGateRing.fill(0.0f);
+            lufsHistogramCounts.fill(0);
+            lufsHistogramEnergy.fill(0.0);
+            lufsAbsoluteCount = 0;
+            lufsAbsoluteEnergy = 0.0;
+            lufsIntegratedDirty = false;
             tpHistL.fill(0.0f);
             tpHistR.fill(0.0f);
             truePeakAbs = 0.0f;
+            peakAbs = 0.0f;
             heldMaxTruePeakLin.store(0.0f, std::memory_order_relaxed);
             smoothed.integratedLufs = -70.0f;
             smoothed.loudnessRangeLu = 0.0f;
             smoothed.maxTruePeakDbTp = -90.0f;
         }
 
+        float analysisBlockPeak = 0.0f;
         for (int i = 0; i < numSamples; ++i)
         {
             const float l = std::isfinite(left[i]) ? std::clamp(left[i], -32.0f, 32.0f) : 0.0f;
@@ -153,6 +245,15 @@ public:
             const float ispL = ituTruePeak4x(tpHistL);
             const float ispR = ituTruePeak4x(tpHistR);
             truePeakAbs = std::max(truePeakAbs, std::max(ispL, ispR));
+            const float analysisSamplePeak = std::max(std::abs(l), std::abs(r));
+            if (analysisPeakWarmup > 0)
+            {
+                --analysisPeakWarmup;
+                analysisBlockPeak = std::max(analysisBlockPeak, analysisSamplePeak);
+            }
+            else
+                analysisBlockPeak = std::max(analysisBlockPeak,
+                                             std::max(analysisSamplePeak, std::max(ispL, ispR)));
 
             // v43.0: Accumulate 400ms K-weighted blocks for ITU-R BS.1770-4 gated Integrated LUFS
             lufsBlockKAccum += static_cast<double>(kwMeanSq);
@@ -169,8 +270,19 @@ public:
                     lufsRingWrite = (lufsRingWrite + 1) & 255;
                     if (lufsRingCount < 256)
                         ++lufsRingCount;
+                    const float blockLufs = -0.691f + 10.0f * std::log10(blkMeanK);
+                    const int bin = std::clamp(static_cast<int>((blockLufs + 70.0f) * 10.0f),
+                                               0, kLufsHistogramBins - 1);
+                    ++lufsHistogramCounts[static_cast<size_t>(bin)];
+                    lufsHistogramEnergy[static_cast<size_t>(bin)] += blkMeanK;
+                    ++lufsAbsoluteCount;
+                    lufsAbsoluteEnergy += blkMeanK;
+                    lufsIntegratedDirty = true;
                 }
             }
+            if (activeAnalysisPeakEpoch != 0
+                && analysisBlockPeak > analysisPeakLinear.load(std::memory_order_relaxed))
+                analysisPeakLinear.store(analysisBlockPeak, std::memory_order_relaxed);
             lowLpState += lowLpCoeff * (mono - lowLpState);
             if (std::abs(lowLpState) > 0.02f)
                 lowPolarityAcc += lowLpState * std::abs(lowLpState);
@@ -186,9 +298,7 @@ public:
                 if (++scopeWriteIdx >= kScopePoints)
                 {
                     scopeWriteIdx = 0;
-                    const int w = 1 - scopeReadIdx.load(std::memory_order_relaxed);
-                    scopeDoubleBuf[static_cast<size_t>(w)] = scopeWriteBuf;
-                    scopeReadIdx.store(w, std::memory_order_release);
+                    scopeSnapshots.publish(scopeWriteBuf);
                 }
             }
 
@@ -203,14 +313,18 @@ public:
     // Safe to call from timer / UI thread
     AudioFeatures getLatestFeatures() const noexcept
     {
-        const int idx = readBufferIndex.load(std::memory_order_acquire);
-        return doubleBuffer[static_cast<size_t>(idx)];
+        return featureSnapshots.read();
+    }
+
+    // Only the thread calling pushBlock/reset may use this non-atomic view.
+    AudioFeatures getAudioThreadFeatures() const noexcept
+    {
+        return audioThreadFeatures;
     }
 
     ScopeSnapshot getLatestScope() const noexcept
     {
-        const int idx = scopeReadIdx.load(std::memory_order_acquire);
-        return scopeDoubleBuf[static_cast<size_t>(idx)];
+        return scopeSnapshots.read();
     }
 
     // v46.0: Lock-free audio-thread accessor for instantaneous normalized per-band sqrt energy weights
@@ -227,6 +341,9 @@ public:
     }
 
 private:
+#if defined(AIAUTOPAN_TEST_ACCESS) && AIAUTOPAN_TEST_ACCESS
+    friend struct SpectralAnalyzerTestAccess;
+#endif
     void precomputeBandBins() noexcept
     {
         // 8 log-spaced frequency band edges (Hz)
@@ -338,12 +455,6 @@ private:
 
         const float meanSqK = sumSqK / n;
         const float frameTpLin = std::max(peakAbs, truePeakAbs);
-        if (resetLoudnessRequested.exchange(false, std::memory_order_relaxed))
-        {
-            smoothed.integratedLufs = -70.0f;
-            smoothed.loudnessRangeLu = 0.0f;
-            smoothed.maxTruePeakDbTp = -90.0f;
-        }
         float prevMaxTp = heldMaxTruePeakLin.load(std::memory_order_relaxed);
         if (frameTpLin > prevMaxTp)
         {
@@ -365,7 +476,7 @@ private:
         rmsBlockCount = 0;
 
         // Activity gate with ~1.5s hold (sample-rate normalized for 512-sample hops)
-        const bool frameActive = (rmsDb > -52.0f);
+        const bool frameActive = (rmsDb > -65.0f);
         if (frameActive)
             holdFrames = std::max(64, static_cast<int>(std::round(1.5 * sampleRate / static_cast<double>(kHopSize))));
         else if (holdFrames > 0)
@@ -556,29 +667,30 @@ private:
         smoothed.rmsDb = 20.0f * std::log10(std::max(smoothed.rmsLinear, 1e-6f));
         smoothed.truePeakDbTp = instTpDb;
         smoothed.maxTruePeakDbTp = maxTpDb;
+        if (lufsIntegratedDirty && lufsAbsoluteCount > 0)
+        {
+            const double relativeGate = (lufsAbsoluteEnergy / static_cast<double>(lufsAbsoluteCount)) * 0.1;
+            const double gateLufs = -0.691 + 10.0 * std::log10(relativeGate);
+            const int firstBin = std::clamp(static_cast<int>(std::floor((gateLufs + 70.0) * 10.0)),
+                                            0, kLufsHistogramBins - 1);
+            double gatedEnergy = 0.0;
+            uint64_t gatedCount = 0;
+            for (int i = firstBin; i < kLufsHistogramBins; ++i)
+            {
+                gatedEnergy += lufsHistogramEnergy[static_cast<size_t>(i)];
+                gatedCount += lufsHistogramCounts[static_cast<size_t>(i)];
+            }
+            if (gatedCount > 0)
+                smoothed.integratedLufs = std::clamp(
+                    static_cast<float>(-0.691 + 10.0 * std::log10(gatedEnergy / static_cast<double>(gatedCount))),
+                    -70.0f, 6.0f);
+            lufsIntegratedDirty = false;
+        }
         if (lufsRingCount > 0)
         {
             double absSum = 0.0;
             for (int i = 0; i < lufsRingCount; ++i)
                 absSum += static_cast<double>(lufsGateRing[static_cast<size_t>(i)]);
-            const double relGateMean = (absSum / static_cast<double>(lufsRingCount)) * 0.1; // -10 LU relative gate
-            double gatedSum = 0.0;
-            int gatedCnt = 0;
-            for (int i = 0; i < lufsRingCount; ++i)
-            {
-                const double v = static_cast<double>(lufsGateRing[static_cast<size_t>(i)]);
-                if (v >= relGateMean)
-                {
-                    gatedSum += v;
-                    ++gatedCnt;
-                }
-            }
-            if (gatedCnt > 0)
-            {
-                const float meanZ = static_cast<float>(gatedSum / static_cast<double>(gatedCnt));
-                smoothed.integratedLufs = std::clamp(-0.691f + 10.0f * std::log10(std::max(meanZ, 1e-9f)), -70.0f, 6.0f);
-            }
-
             // v44.0: EBU Tech 3342 Loudness Range (LRA): -20 LU relative gate, 10th to 95th percentile span (zero heap allocs)
             if (lufsRingCount >= 4)
             {
@@ -644,9 +756,8 @@ private:
 
     void publishSnapshot(const AudioFeatures& f) noexcept
     {
-        const int writeIdx = 1 - readBufferIndex.load(std::memory_order_relaxed);
-        doubleBuffer[static_cast<size_t>(writeIdx)] = f;
-        readBufferIndex.store(writeIdx, std::memory_order_release);
+        audioThreadFeatures = f;
+        featureSnapshots.publish(f);
     }
 
     juce::dsp::FFT fft;
@@ -671,10 +782,21 @@ private:
     std::array<float, 256> lufsGateRing {};
     int lufsRingWrite = 0;
     int lufsRingCount = 0;
+    static constexpr int kLufsHistogramBins = 1101; // 0.1 LU bins from -70 to +40 LUFS
+    std::array<uint64_t, kLufsHistogramBins> lufsHistogramCounts {};
+    std::array<double, kLufsHistogramBins> lufsHistogramEnergy {};
+    uint64_t lufsAbsoluteCount = 0;
+    double lufsAbsoluteEnergy = 0.0;
+    bool lufsIntegratedDirty = false;
     double lufsBlockKAccum = 0.0;
     int lufsBlockSamples = 0;
     std::atomic<float> heldMaxTruePeakLin { 0.0f };
     std::atomic<bool> resetLoudnessRequested { false };
+    std::atomic<uint32_t> requestedAnalysisPeakEpoch { 0 };
+    std::atomic<uint32_t> publishedAnalysisPeakEpoch { 0 };
+    std::atomic<float> analysisPeakLinear { 0.0f };
+    uint32_t activeAnalysisPeakEpoch = 0;
+    int analysisPeakWarmup = 0;
     std::array<std::atomic<float>, kNumFreqBands> liveBandWeights {};
     std::array<std::atomic<float>, kNumBands24> liveBand24Weights {};
 
@@ -730,12 +852,11 @@ private:
     int holdFrames = 0;
 
     AudioFeatures smoothed {};
-    std::array<AudioFeatures, 2> doubleBuffer {};
-    std::atomic<int> readBufferIndex { 0 };
+    AudioFeatures audioThreadFeatures {};
+    AnalyzerSnapshot<AudioFeatures> featureSnapshots;
 
     ScopeSnapshot scopeWriteBuf {};
-    std::array<ScopeSnapshot, 2> scopeDoubleBuf {};
-    std::atomic<int> scopeReadIdx { 0 };
+    AnalyzerSnapshot<ScopeSnapshot> scopeSnapshots;
     int scopeWriteIdx = 0;
     int scopeDecim = 0;
 };

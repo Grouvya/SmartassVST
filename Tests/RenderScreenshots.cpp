@@ -4,8 +4,12 @@
 #include "../Source/DSP/LiveAbLoudness.h"
 #include "../Source/ActionMenuSearch.h"
 #include "../Source/AI/MatchedRenderExport.h"
+#include "../Source/AI/PassageMatcher.h"
+#include <array>
+#include <cstdint>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <thread>
 #if defined(_WIN32)
   #if defined(_MSC_VER)
@@ -23,6 +27,55 @@
 
 struct AIAutoPanTestAccess
 {
+    static bool standaloneRecordingActive(const AIAutoPanAudioProcessor& processor)
+    {
+        return processor.atomicStandaloneRecording.load();
+    }
+
+    static bool standaloneBuffering(const AIAutoPanAudioProcessor& processor)
+    {
+        return processor.standaloneBuffering.load();
+    }
+
+    static bool pauseClearsBuffering(AIAutoPanAudioProcessor& processor)
+    {
+        const auto playingState = processor.standalonePlaybackState.load();
+        if ((playingState & 1u) == 0)
+            return false;
+        processor.setStandalonePlaying(false);
+        processor.publishStandaloneBuffering(true, playingState);
+        return !processor.standaloneBuffering.load();
+    }
+
+    static bool verifyBatchAllocationFailure(AIAutoPanAudioProcessor& processor)
+    {
+        processor.batchActive.store(true);
+        processor.batchFinishedFlag.store(false);
+        AIAutoPanAudioProcessor::BatchRenderWorker worker(processor);
+        worker.simulateAllocationFailure = true;
+        worker.run();
+        const bool reported = !processor.batchActive.load() && processor.batchFinishedFlag.load()
+            && !processor.lastBatchRenderResult.success
+            && processor.lastBatchRenderResult.summaryReport.find("memory") != std::string::npos;
+        processor.batchFinishedFlag.store(false);
+        return reported;
+    }
+    static bool verifyRecordingStartInterruption(AIAutoPanAudioProcessor& processor)
+    {
+        processor.standaloneHostSampleRate.store(44100.0);
+        processor.standaloneRecordingRateChanged.store(false);
+        processor.standaloneRecordingInterrupted.store(true);
+        processor.atomicStandaloneRecording.store(false);
+        const bool started = processor.finishStandaloneRecordingStart(44100.0);
+        return !started && processor.standaloneRecordingInterrupted.load()
+            && !processor.standaloneRecordingRateChanged.load();
+    }
+    static bool recordingStoppedForRateChange(const AIAutoPanAudioProcessor& processor)
+    {
+        return !processor.atomicStandaloneRecording.load()
+            && processor.standaloneRecordingRateChanged.load()
+            && processor.standaloneRecorderNeedsClose.load();
+    }
     static void applyDirective(AIAutoPanAudioProcessor& processor, const aiautopan::SharedTrackDirective& directive)
     {
         processor.applyMasterDirective(directive);
@@ -31,6 +84,20 @@ struct AIAutoPanTestAccess
         AIAutoPanAudioProcessor& processor, const aiautopan::SharedTrackDirective& directive)
     {
         return processor.applyMasterDirective(directive);
+    }
+    static aiautopan::DirectiveReceipt applyGuardedDirective(
+        AIAutoPanAudioProcessor& processor, const aiautopan::SharedTrackDirective& directive, uint32_t epoch)
+    {
+        return processor.applyMasterDirectiveWithUndoGuard(directive, epoch);
+    }
+    static aiautopan::DirectiveReceipt applyDirectiveWithInterleavedUndo(
+        AIAutoPanAudioProcessor& processor, const aiautopan::SharedTrackDirective& directive, uint32_t epoch)
+    {
+        juce::ValueTree snapshot;
+        const auto result = processor.applyMasterDirective(directive, &snapshot);
+        processor.pushLocalUndoSnapshot();
+        processor.registerProposalUndoGuard(epoch, snapshot);
+        return result;
     }
     static bool stage(AIAutoPanAudioProcessor& processor, const aiautopan::MixTrackSnapshot& track,
                       const aiautopan::SolverSettings& settings)
@@ -100,6 +167,20 @@ struct AIAutoPanTestAccess
         processor.atomicHostBpm.store(120.0);
     }
     static bool listening(const AIAutoPanAudioProcessor& processor) { return processor.masterListeningActive; }
+    static uint32_t analysisPeakEpoch(const AIAutoPanAudioProcessor& processor) { return processor.masterAnalysisPeakEpoch; }
+    static int masterFrames(const AIAutoPanAudioProcessor& processor) { return processor.masterSongAccum.activeFrames; }
+    static int cachedMasterFrames(const AIAutoPanAudioProcessor& processor) { return processor.cachedMasterFrames; }
+    static void seedCachedMaster(AIAutoPanAudioProcessor& processor)
+    {
+        processor.cachedMasterFrames = 50;
+        processor.cachedMasterSummary.rmsDb = -17.0f;
+        processor.cachedMasterDurationSeconds = 5.0;
+    }
+    static void markEmptyExtension(AIAutoPanAudioProcessor& processor)
+    {
+        processor.extendingPlayedAnalysis = true;
+        processor.extensionBaselineFrames = processor.analysisFrameCount();
+    }
     static float directedGain(const AIAutoPanAudioProcessor& processor) { return processor.masterDirectedGainDb; }
     static float directedPan(const AIAutoPanAudioProcessor& processor) { return processor.atomicTargetPan.load(); }
     static float directedEq(const AIAutoPanAudioProcessor& processor) { return processor.masterDirectedEq6Db[0]; }
@@ -121,6 +202,23 @@ struct AIAutoPanTestAccess
     static float morphedSectionEq(const AIAutoPanAudioProcessor& processor) { return processor.morphedSectionTrim.eq6Db[0]; }
     static float morphedSectionGain(const AIAutoPanAudioProcessor& processor) { return processor.morphedSectionTrim.gainTrimDb; }
     static bool sectionFadingOut(const AIAutoPanAudioProcessor& processor) { return processor.sectionMorphFadingOut; }
+    static int activeSection(const AIAutoPanAudioProcessor& processor) { return processor.activeSectionSlotIdx; }
+    static float audioSectionGain(const AIAutoPanAudioProcessor& processor) { return processor.audioSectionTrim.gainTrimDb; }
+    static float audioSectionEq(const AIAutoPanAudioProcessor& processor) { return processor.audioSectionTrim.eq6Db[0]; }
+    static float sectionTail(const AIAutoPanAudioProcessor& processor) { return processor.sectionTrimSlots[0].tailScale; }
+    static bool audioSectionActive(const AIAutoPanAudioProcessor& processor) { return processor.audioSectionActive; }
+    static void setHostPpq(AIAutoPanAudioProcessor& processor, double ppq, bool playing = true)
+    {
+        processor.atomicHostIsPlaying.store(playing);
+        processor.atomicHasPpq.store(playing);
+        processor.atomicHostPpq.store(ppq);
+    }
+    static void setDistinctSectionGains(AIAutoPanAudioProcessor& processor)
+    {
+        processor.sectionTrimSlots[0].gainTrimDb = 0.0f;
+        processor.sectionTrimSlots[1].gainTrimDb = 2.0f;
+        processor.sectionTrimSlots[2].gainTrimDb = -2.0f;
+    }
     static bool submitSectionEditor(AIAutoPanAudioProcessorEditor& editor,
                                     const AIAutoPanAudioProcessor::PendingMixTrackChoice& choice)
     {
@@ -144,6 +242,29 @@ struct AIAutoPanTestAccess
         time->setText("900");
         overlay.sectionEditor->exitModalState(1);
         return true;
+    }
+    static bool editSectionTimelineRows(AIAutoPanAudioProcessorEditor& editor)
+    {
+        editor.editSectionTimeline();
+        if (editor.sectionTimelineWindow == nullptr)
+            return false;
+        const auto text = editor.sectionTimelineWindow->getTextEditorContents("sections");
+        auto* field = editor.sectionTimelineWindow->getTextEditor("sections");
+        if (field == nullptr || !text.contains("Drop") || !text.contains("Breakdown") || !text.contains("\n"))
+            return false;
+        field->setText("0, 3, Drop\n3, 8, Breakdown");
+        editor.sectionTimelineWindow->exitModalState(1);
+        juce::MessageManager::callAsync([] {
+            juce::MessageManager::callAsync([] { juce::MessageManager::getInstance()->stopDispatchLoop(); });
+        });
+        juce::MessageManager::getInstance()->runDispatchLoop();
+        return true;
+    }
+    static juce::String analysisNotice(AIAutoPanAudioProcessorEditor& editor,
+                                       const AIAutoPanAudioProcessor::UIStateSnapshot& snapshot)
+    {
+        editor.mixReviewOverlay.updateAnalysisNotice(snapshot);
+        return editor.mixReviewOverlay.summaryLabel.getText();
     }
     static void setDiagnosticsFixture(AIAutoPanAudioProcessor& processor)
     {
@@ -173,6 +294,10 @@ struct AIAutoPanTestAccess
         processor.atomicMasterBusMode.store(true);
         processor.hasAutoMixAbSnapshots = true;
         processor.atomicAutoMixAbShowingPre.store(true);
+    }
+    static void enableCodecMaster(AIAutoPanAudioProcessor& processor)
+    {
+        processor.atomicMasterBusMode.store(true);
     }
     static void switchLiveAbSide(AIAutoPanAudioProcessor& processor)
     {
@@ -256,11 +381,468 @@ struct AIAutoPanTestAccess
         for (auto& band : track.sectionBands24Sum[static_cast<size_t>(section)])
             band += 0.2f * count;
     }
+    static void finalizeLevelFixture(AIAutoPanAudioProcessor& processor, float quietPeak,
+                                     float quietDropLevel, float heldPeak)
+    {
+        addAnalysisFrames(processor, 100, 0);
+        auto quiet = processor.songTrackAccums.front();
+        quiet.accum.instanceId = 43;
+        quiet.accum.trackName = "Quiet track";
+        quiet.accum.rmsLinear = 2.0f;
+        quiet.accum.shortTermLufs = -3400.0f;
+        quiet.accum.maxTruePeakDbTp = heldPeak;
+        quiet.peakRmsLinear = quietPeak;
+        quiet.dropFrames = 20;
+        quiet.dropRmsSum = quietDropLevel * quiet.dropFrames;
+        quiet.sectionRmsSum[0] = 2.0f;
+        processor.songTrackAccums.push_back(quiet);
+        processor.finalizeMasterListenAndMix({});
+    }
+    static float cachedRms(const AIAutoPanAudioProcessor& processor, size_t index)
+    {
+        return processor.cachedSongSummary.at(index).rmsDb;
+    }
+    static float stagedGain(const AIAutoPanAudioProcessor& processor, size_t index)
+    {
+        return processor.pendingWholeSongDirectives.at(index).assignedGainDb;
+    }
+    static bool stagedGainIsPeakSafe(const AIAutoPanAudioProcessor& processor, size_t index)
+    {
+        const auto& directive = processor.pendingWholeSongDirectives.at(index);
+        const auto& track = processor.pendingWholeSongSummary.at(index);
+        return directive.assignedGainDb <= std::max(-10.5f, aiautopan::autoMixPeakGainLimit(directive, track)) + 0.0001f;
+    }
+    static void setLiveRole(AIAutoPanAudioProcessor& processor, uint64_t id,
+                            aiautopan::InstrumentRole role, float confidence, uint8_t flags)
+    {
+        aiautopan::MixTrackSnapshot live;
+        live.instanceId = id;
+        live.role = role;
+        live.roleConfidence = confidence;
+        live.isActive = false;
+        live.channelFeaturesMask = flags;
+        processor.cachedAllTracks = { live };
+    }
+    static void finishAnalysis(AIAutoPanAudioProcessor& processor)
+    {
+        processor.finalizeMasterListenAndMix({});
+    }
+    static float cachedIntegratedLufs(const AIAutoPanAudioProcessor& processor, size_t index)
+    {
+        return processor.cachedSongSummary.at(index).integratedLufs;
+    }
+    static float cachedGainLoudness(const AIAutoPanAudioProcessor& processor, size_t index)
+    {
+        return processor.cachedSongSectionStats.at(index).integratedLufs;
+    }
+    static float heldInputPeak(const AIAutoPanAudioProcessor& processor)
+    {
+        return processor.analyzer.getLatestFeatures().maxTruePeakDbTp;
+    }
+    static aiautopan::MixTrackSnapshot cachedTrack(const AIAutoPanAudioProcessor& processor, size_t index)
+    {
+        return processor.cachedSongSummary.at(index);
+    }
+    static void setGainOnlyReviewTargets(AIAutoPanAudioProcessor& processor)
+    {
+        for (auto& directive : processor.pendingWholeSongDirectives)
+        {
+            const auto id = directive.targetInstanceId;
+            const auto role = directive.assignedRole;
+            const auto priority = directive.assignedPriority;
+            directive = {};
+            directive.targetInstanceId = id;
+            directive.assignedRole = role;
+            directive.assignedPriority = priority;
+            directive.assignedGainDb = 2.0f;
+            directive.valid = 1;
+        }
+    }
+    static uint64_t feedbackRejected(const AIAutoPanAudioProcessor& processor)
+    {
+        return processor.proposalFeedbackRejected[0];
+    }
+    static uint64_t featureFeedbackRejected(const AIAutoPanAudioProcessor& processor)
+    {
+        uint64_t total = 0;
+        for (const auto& cell : processor.proposalFeatureFeedback)
+            total += cell.rejected;
+        return total;
+    }
 };
 
 int main(int argc, char* argv[])
 {
     juce::ScopedJuceInitialiser_GUI guiInit;
+
+    if (argc > 1 && juce::String(argv[1]) == "--verify-analysis-boundaries")
+    {
+        using namespace aiautopan;
+        {
+            auto processor = std::make_unique<AIAutoPanAudioProcessor>();
+            AIAutoPanTestAccess::seedCachedMaster(*processor);
+            AIAutoPanTestAccess::addAnalysisFrames(*processor, 10, 0);
+            AIAutoPanTestAccess::markEmptyExtension(*processor);
+            AIAutoPanTestAccess::finishAnalysis(*processor);
+            if (AIAutoPanTestAccess::cachedMasterFrames(*processor) != 50)
+                return 1;
+            AIAutoPanTestAccess::finishAnalysis(*processor);
+            if (AIAutoPanTestAccess::cachedMasterFrames(*processor) != 0)
+                return 1;
+        }
+        {
+            auto master = std::make_unique<AIAutoPanAudioProcessor>();
+            auto* role = master->getAPVTS().getParameter("roleOverride");
+            role->setValueNotifyingHost(role->convertTo0to1(static_cast<float>(InstrumentRole::MasterBus) + 1.0f));
+            master->prepareToPlay(48000.0, 256);
+            master->toggleMasterListenAndMix();
+            juce::AudioBuffer<float> audio(2, 256);
+            juce::MidiBuffer midi;
+            for (int block = 0; block < 160; ++block)
+            {
+                for (int i = 0; i < 256; ++i)
+                {
+                    const float sample = 0.0025f * std::sin(2.0 * juce::MathConstants<double>::pi
+                        * 1000.0 * (block * 256 + i) / 48000.0);
+                    audio.setSample(0, i, sample);
+                    audio.setSample(1, i, sample);
+                }
+                master->processBlock(audio, midi);
+                AIAutoPanTestAccess::tick(*master);
+            }
+            if (AIAutoPanTestAccess::masterFrames(*master) == 0)
+                return 1;
+            master->toggleMasterListenAndMix();
+        }
+        {
+            auto master = std::make_unique<AIAutoPanAudioProcessor>();
+            auto channel = std::make_unique<AIAutoPanAudioProcessor>();
+            auto* role = master->getAPVTS().getParameter("roleOverride");
+            role->setValueNotifyingHost(role->convertTo0to1(static_cast<float>(InstrumentRole::MasterBus) + 1.0f));
+            master->prepareToPlay(48000.0, 256);
+            auto* channelRole = channel->getAPVTS().getParameter("roleOverride");
+            channelRole->setValueNotifyingHost(channelRole->convertTo0to1(static_cast<float>(InstrumentRole::VocalLead) + 1.0f));
+            channel->prepareToPlay(48000.0, 256);
+            AIAutoPanTestAccess::setLoop(*master, 0.0, 4.0, true);
+            if (!master->beginHostLoopAnalysis())
+                return 1;
+            const auto waitingEpoch = AIAutoPanTestAccess::analysisPeakEpoch(*master);
+            juce::AudioBuffer<float> audio(2, 256);
+            juce::MidiBuffer midi;
+            int64_t frame = 0;
+            const auto process = [&](float amplitude) {
+                for (int i = 0; i < audio.getNumSamples(); ++i)
+                {
+                    const float sample = amplitude * std::sin(2.0 * juce::MathConstants<double>::pi
+                        * 1000.0 * frame++ / 48000.0);
+                    audio.setSample(0, i, sample);
+                    audio.setSample(1, i, sample);
+                }
+                channel->processBlock(audio, midi);
+            };
+            AIAutoPanTestAccess::tick(*channel);
+            for (int i = 0; i < 80; ++i)
+                process(0.8f);
+            AIAutoPanTestAccess::tick(*channel);
+            AIAutoPanTestAccess::setHostPpq(*master, 3.9);
+            AIAutoPanTestAccess::tick(*master);
+            if (AIAutoPanTestAccess::analysisPeakEpoch(*master) != waitingEpoch)
+                return 1;
+            AIAutoPanTestAccess::setHostPpq(*master, 0.1);
+            AIAutoPanTestAccess::tick(*master);
+            const auto collectingEpoch = AIAutoPanTestAccess::analysisPeakEpoch(*master);
+            AIAutoPanTestAccess::tick(*channel);
+            AIAutoPanTestAccess::setHostPpq(*master, 0.2);
+            AIAutoPanTestAccess::tick(*master);
+            if (collectingEpoch == 0 || collectingEpoch == waitingEpoch
+                || AIAutoPanTestAccess::analysisPeakEpoch(*master) != collectingEpoch)
+                return 1;
+            for (int i = 0; i < 80; ++i)
+            {
+                for (int block = 0; block < 8; ++block)
+                    process(0.0025f);
+                AIAutoPanTestAccess::tick(*channel);
+                AIAutoPanTestAccess::tick(*master);
+            }
+            AIAutoPanTestAccess::finishAnalysis(*master);
+            const auto captured = AIAutoPanTestAccess::cachedTrack(*master, 0);
+            if (captured.analysisPeakFromFallback || captured.maxTruePeakDbTp > -45.0f)
+            {
+                std::cerr << "FAIL: loop capture included the loud pre-loop peak\n";
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    if (argc > 1 && juce::String(argv[1]) == "--verify-analysis-peak-link")
+    {
+        using namespace aiautopan;
+        auto master = std::make_unique<AIAutoPanAudioProcessor>();
+        auto channel = std::make_unique<AIAutoPanAudioProcessor>();
+        for (auto* processor : { master.get(), channel.get() })
+            processor->prepareToPlay(48000.0, 256);
+        auto* masterRole = master->getAPVTS().getParameter("roleOverride");
+        masterRole->setValueNotifyingHost(masterRole->convertTo0to1(
+            static_cast<float>(InstrumentRole::MasterBus) + 1.0f));
+        auto* channelRole = channel->getAPVTS().getParameter("roleOverride");
+        channelRole->setValueNotifyingHost(channelRole->convertTo0to1(
+            static_cast<float>(InstrumentRole::VocalLead) + 1.0f));
+
+        juce::AudioBuffer<float> audio(2, 256);
+        juce::MidiBuffer midi;
+        int64_t frame = 0;
+        const auto process = [&](float amplitude) {
+            for (int i = 0; i < audio.getNumSamples(); ++i)
+            {
+                const float sample = amplitude * std::sin(2.0 * 3.141592653589793
+                                                          * 1000.0 * frame++ / 48000.0);
+                audio.setSample(0, i, sample);
+                audio.setSample(1, i, sample);
+            }
+            channel->processBlock(audio, midi);
+        };
+        for (int i = 0; i < 80; ++i)
+            process(0.8f);
+        for (int i = 0; i < 80; ++i)
+            process(0.002f);
+        AIAutoPanTestAccess::tick(*channel);
+        master->toggleMasterListenAndMix();
+        AIAutoPanTestAccess::tick(*channel);
+        for (int i = 0; i < 100; ++i)
+        {
+            for (int block = 0; block < 8; ++block)
+                process(0.002f);
+            AIAutoPanTestAccess::tick(*channel);
+            AIAutoPanTestAccess::tick(*master);
+        }
+        AIAutoPanTestAccess::finishAnalysis(*master);
+        const auto captured = AIAutoPanTestAccess::cachedTrack(*master, 0);
+        if (AIAutoPanTestAccess::heldInputPeak(*channel) < -5.0f
+            || captured.analysisPeakFromFallback || captured.maxTruePeakDbTp > -48.0f
+            || captured.rmsDb > -53.0f || AIAutoPanTestAccess::stagedGain(*master, 0) <= 1.0f)
+        {
+            std::cerr << "FAIL: linked analysis must detect quiet audio and use its own peak rather than the earlier held peak\n";
+            return 1;
+        }
+        return 0;
+    }
+
+    if (argc > 1 && juce::String(argv[1]) == "--verify-automix-reanalysis-fixes")
+    {
+        using namespace aiautopan;
+        auto master = std::make_unique<AIAutoPanAudioProcessor>();
+        AIAutoPanTestAccess::finalizeLevelFixture(*master, 0.02f, 0.02f, -90.0f);
+        const auto vocalName = juce::String(getRoleProfile(InstrumentRole::VocalLead).shortName);
+        const auto kickName = juce::String(getRoleProfile(InstrumentRole::Kick).shortName);
+        AIAutoPanTestAccess::setLiveRole(*master, 43, InstrumentRole::PluckArp, 0.0f, 0);
+        if (!master->reSolveCachedWholeSongAutoMix())
+            return 1;
+        auto choices = master->getPendingWholeSongTrackChoices();
+        if (choices.size() != 2 || choices[1].roleName != vocalName || !choices[1].included)
+            return 1;
+        AIAutoPanTestAccess::setLiveRole(*master, 43, InstrumentRole::Kick, 1.0f, kTrackManualRole);
+        if (!master->reSolveCachedWholeSongAutoMix())
+            return 1;
+        choices = master->getPendingWholeSongTrackChoices();
+        if (choices.size() != 2 || choices[1].roleName != kickName || !choices[1].included)
+            return 1;
+        AIAutoPanTestAccess::setLiveRole(*master, 43, InstrumentRole::PluckArp, 0.0f, 0);
+        if (!master->reSolveCachedWholeSongAutoMix())
+            return 1;
+        choices = master->getPendingWholeSongTrackChoices();
+        if (choices.size() != 2 || choices[1].roleName != vocalName || !choices[1].included)
+            return 1;
+
+        auto learner = std::make_unique<AIAutoPanAudioProcessor>();
+        MixTrackSnapshot track;
+        track.instanceId = 8001;
+        track.role = InstrumentRole::VocalLead;
+        track.roleConfidence = 0.9f;
+        track.isActive = true;
+        track.rmsLinear = 0.1f;
+        track.rmsDb = -20.0f;
+        track.bandEnergies.fill(0.125f);
+        track.bands24.fill(0.2f);
+        auto protectedTrack = track;
+        protectedTrack.instanceId = 8002;
+        protectedTrack.role = InstrumentRole::Kick;
+        protectedTrack.channelFeaturesMask = kTrackBlocksMasterDirectives;
+        if (!AIAutoPanTestAccess::stageTracks(*learner, { track, protectedTrack }))
+            return 1;
+        choices = learner->getPendingWholeSongTrackChoices();
+        if (choices.size() != 2 || !choices[0].included || choices[1].included
+            || !learner->setPendingWholeSongTrackIncluded(choices[0].reviewRevision, track.instanceId, false))
+            return 1;
+        AIAutoPanTestAccess::setGainOnlyReviewTargets(*learner);
+        AIAutoPanTestAccess::stageMasterPreview(*learner, 0.0f);
+        learner->applyPendingWholeSongMix();
+        if (AIAutoPanTestAccess::feedbackRejected(*learner) != 1
+            || AIAutoPanTestAccess::featureFeedbackRejected(*learner) != 1)
+            return 1;
+
+        auto listener = std::make_unique<AIAutoPanAudioProcessor>();
+        auto* roleParameter = listener->getAPVTS().getParameter("roleOverride");
+        roleParameter->setValueNotifyingHost(roleParameter->convertTo0to1(
+            static_cast<float>(InstrumentRole::MasterBus) + 1.0f));
+        listener->prepareToPlay(48000.0, 256);
+        listener->toggleMasterListenAndMix();
+        MixBusIPC source;
+        uint32_t epoch = 0, autoFixEpoch = 0;
+        MasterConductorState state;
+        track.instanceId = 99181234;
+        track.shortTermLufs = -20.0f;
+        track.maxTruePeakDbTp = -1.0f;
+        track.analysisPeakDbTp = -22.0f;
+        auto quietTrack = track;
+        quietTrack.instanceId = 99181235;
+        quietTrack.rmsDb = -55.0f;
+        quietTrack.rmsLinear = std::pow(10.0f, quietTrack.rmsDb / 20.0f);
+        quietTrack.integratedLufs = -58.0f;
+        quietTrack.maxTruePeakDbTp = -2.0f;
+        quietTrack.analysisPeakDbTp = -48.0f;
+        for (int i = 0; i < 80; ++i)
+        {
+            track.integratedLufs = i < 40 ? -24.0f : (i < 79 ? -15.0f : -70.0f);
+            source.syncAndSnapshot(track, false, false, epoch, autoFixEpoch, state);
+            track.analysisPeakEpoch = state.analysisPeakEpoch;
+            quietTrack.analysisPeakEpoch = state.analysisPeakEpoch;
+            source.syncAndSnapshot(quietTrack, false, false, epoch, autoFixEpoch, state);
+            AIAutoPanTestAccess::tick(*listener);
+        }
+        AIAutoPanTestAccess::finishAnalysis(*listener);
+        source.unregisterInstance(track.instanceId);
+        source.unregisterInstance(quietTrack.instanceId);
+        if (std::abs(AIAutoPanTestAccess::cachedIntegratedLufs(*listener, 0) + 15.0f) > 0.001f
+            || std::abs(AIAutoPanTestAccess::cachedGainLoudness(*listener, 0) + 15.0f) > 0.001f
+            || std::abs(AIAutoPanTestAccess::cachedTrack(*listener, 0).maxTruePeakDbTp + 22.0f) > 0.001f
+            || std::abs(AIAutoPanTestAccess::cachedRms(*listener, 1) + 55.0f) > 0.01f
+            || AIAutoPanTestAccess::stagedGain(*listener, 1) < 1.0f)
+            return 1;
+        auto measured = AIAutoPanTestAccess::cachedTrack(*listener, 0);
+        auto missing = measured;
+        missing.integratedLufs = -70.0f;
+        SolverSettings settings;
+        settings.mixHeadroomEnabled = false;
+        MultiTrackPanSolver solver;
+        const auto measuredGain = solver.computeMasterMixDirectives({ measured }, settings);
+        const auto missingGain = solver.computeMasterMixDirectives({ missing }, settings);
+        if (measuredGain.size() != 1 || missingGain.size() != 1
+            || measuredGain[0].assignedGainDb >= missingGain[0].assignedGainDb - 0.5f)
+            return 1;
+
+        auto reporter = std::make_unique<AIAutoPanAudioProcessor>();
+        reporter->prepareToPlay(48000.0, 256);
+        auto* reporterRole = reporter->getAPVTS().getParameter("roleOverride");
+        reporterRole->setValueNotifyingHost(reporterRole->convertTo0to1(
+            static_cast<float>(InstrumentRole::Kick) + 1.0f));
+        AIAutoPanTestAccess::tick(*reporter);
+        MixBusIPC observer;
+        MixTrackSnapshot observerSnapshot;
+        observerSnapshot.instanceId = 99181235;
+        const auto checkManualFlag = [&](bool expected) {
+            const auto snapshots = observer.syncAndSnapshot(observerSnapshot, false, false, epoch, autoFixEpoch, state);
+            const auto found = std::find_if(snapshots.begin(), snapshots.end(), [&](const auto& snapshot) {
+                return snapshot.instanceId == AIAutoPanTestAccess::instanceId(*reporter);
+            });
+            return found != snapshots.end() && ((found->channelFeaturesMask & kTrackManualRole) != 0) == expected;
+        };
+        if (!checkManualFlag(true))
+            return 1;
+        reporterRole->setValueNotifyingHost(reporterRole->convertTo0to1(0.0f));
+        AIAutoPanTestAccess::tick(*reporter);
+        const bool cleared = checkManualFlag(false);
+        observer.unregisterInstance(observerSnapshot.instanceId);
+        return cleared ? 0 : 1;
+    }
+
+    if (argc > 1 && juce::String(argv[1]) == "--verify-active-level-balance")
+    {
+        auto steady = std::make_unique<AIAutoPanAudioProcessor>();
+        auto transient = std::make_unique<AIAutoPanAudioProcessor>();
+        auto peakLimited = std::make_unique<AIAutoPanAudioProcessor>();
+        AIAutoPanTestAccess::finalizeLevelFixture(*steady, 0.02f, 0.02f, -90.0f);
+        AIAutoPanTestAccess::finalizeLevelFixture(*transient, 0.3f, 0.2f, -90.0f);
+        AIAutoPanTestAccess::finalizeLevelFixture(*peakLimited, 0.3f, 0.2f, -2.0f);
+        const float steadyRms = AIAutoPanTestAccess::cachedRms(*steady, 1);
+        const float transientRms = AIAutoPanTestAccess::cachedRms(*transient, 1);
+        const float steadyGain = AIAutoPanTestAccess::stagedGain(*steady, 1);
+        const float transientGain = AIAutoPanTestAccess::stagedGain(*transient, 1);
+        const auto peakChoices = peakLimited->getPendingWholeSongTrackChoices();
+        return std::abs(steadyRms - 20.0f * std::log10(0.02f)) < 0.001f
+            && std::abs(steadyRms - transientRms) < 0.001f
+            && std::abs(steadyGain - transientGain) < 0.001f
+            && steadyGain > 0.0f
+            && AIAutoPanTestAccess::stagedGain(*peakLimited, 1) < transientGain - 0.1f
+            && peakChoices.size() == 2 && peakChoices[1].rationale.contains("input-peak allowance")
+            && AIAutoPanTestAccess::stagedGainIsPeakSafe(*peakLimited, 1) ? 0 : 1;
+    }
+
+    if (argc > 1 && juce::String(argv[1]) == "--verify-codec-audition")
+    {
+        auto processor = std::make_unique<AIAutoPanAudioProcessor>();
+        processor->prepareToPlay(48000.0, 256);
+        auto source = std::make_shared<aiautopan::CodecAuditionData>();
+        source->sampleRate = 48000.0;
+        source->original.setSize(2, 48000);
+        source->encoded.setSize(2, 48000);
+        for (int channel = 0; channel < 2; ++channel)
+            for (int i = 0; i < 48000; ++i)
+            {
+                source->original.setSample(channel, i, 0.2f);
+                source->encoded.setSample(channel, i, -0.2f);
+            }
+        if (!processor->installCodecAudition(source) || processor->setCodecAuditionMode(1))
+            return 1;
+        AIAutoPanTestAccess::enableCodecMaster(*processor);
+        processor->setTruePeakLimiterPreset(1);
+        juce::MemoryBlock before, after;
+        processor->getStateInformation(before);
+        if (!processor->setCodecAuditionMode(1))
+            return 1;
+        juce::AudioBuffer<float> audio(2, 256);
+        juce::MidiBuffer midi;
+        auto processSilence = [&]() {
+            audio.clear();
+            processor->processBlock(audio, midi);
+            return audio.getSample(0, 255);
+        };
+        for (int i = 0; i < 12; ++i)
+            processSilence();
+        if (audio.getSample(0, 255) < 0.1f || processor->installCodecAudition(source)
+            || !processor->setCodecAuditionMode(2))
+            return 1;
+        for (int i = 0; i < 12; ++i)
+            processSilence();
+        if (audio.getSample(0, 255) > -0.1f)
+            return 1;
+        processor->getStateInformation(after);
+        if (before != after)
+            return 1;
+        processor->setNonRealtime(true);
+        processSilence();
+        if (processor->getCodecAuditionMode() != 0 || audio.getMagnitude(0, 0, 256) > 1.0e-5f
+            || processor->setCodecAuditionMode(1))
+            return 1;
+        processor->setNonRealtime(false);
+        processor->prepareToPlay(44100.0, 256);
+        if (processor->setCodecAuditionMode(1))
+            return 1;
+        processor->prepareToPlay(48000.0, 256);
+        if (!processor->setCodecAuditionMode(1))
+            return 1;
+        for (int i = 0; i < 12; ++i)
+            processSilence();
+        processor->stopCodecAudition();
+        for (int i = 0; i < 12; ++i)
+            processSilence();
+        if (audio.getMagnitude(0, 0, 256) > 1.0e-5f || !processor->installCodecAudition(source))
+            return 1;
+        if (!processor->setCodecAuditionMode(1))
+            return 1;
+        processor->processBlockBypassed(audio, midi);
+        return processor->getCodecAuditionMode() == 0 ? 0 : 1;
+    }
 
     if (argc > 1 && juce::String(argv[1]) == "--verify-live-target-pins")
     {
@@ -1096,7 +1678,10 @@ int main(int argc, char* argv[])
             || !sender->getLastMixDeliveryReport().contains("waiting for track"))
             return 1;
         AIAutoPanTestAccess::tick(*receiver);
-        if (!sender->getLastMixDeliveryReport().contains("Receipt track: accepted"))
+        for (int i = 0; i < 3; ++i)
+            AIAutoPanTestAccess::tick(*receiver);
+        if (!sender->getLastMixDeliveryReport().contains("Receipt track: accepted")
+            || receiver->undoLastReceivedProposal() != AIAutoPanAudioProcessor::ProposalUndoResult::Restored)
             return 1;
         receiver->setDirectiveTargetExclusions(aiautopan::excludeDirectiveGain);
         if (!AIAutoPanTestAccess::sendStaged(*sender))
@@ -1136,7 +1721,7 @@ int main(int argc, char* argv[])
         if (!AIAutoPanTestAccess::stage(processor, track, {}) || !processor.canApplyPendingWholeSongMix())
             return 1;
         const auto before = processor.getPendingWholeSongTrackChoices();
-        const auto mutexName = "Local\\AIAutoPanVST_MixBus_Mutex_v37_PID_"
+        const auto mutexName = "Local\\AIAutoPanVST_MixBus_Mutex_v45_PID_"
             + std::to_string(GetCurrentProcessId());
         HANDLE mutex = OpenMutexA(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, mutexName.c_str());
         if (mutex == nullptr)
@@ -1262,7 +1847,10 @@ int main(int argc, char* argv[])
             || !comparison.contains("live 50%")
             || !comparison.contains("reference average 25%")
             || !comparison.contains("reference estimate: -10.0 LUFS")
-            || !comparison.contains("different passages"))
+            || !comparison.contains("different passages")
+            || !comparison.contains("same offline meter")
+            || !comparison.contains("Compare Selected Audio Passages")
+            || !comparison.contains("cannot verify"))
             return 1;
         auto processor = std::make_unique<AIAutoPanAudioProcessor>();
         AIAutoPanTestAccess::setDiagnosticsFixture(*processor);
@@ -1276,9 +1864,20 @@ int main(int argc, char* argv[])
         aiautopan::MixTrackSnapshot oldTrack;
         oldTrack.instanceId = 123;
         oldTrack.trackName = "Lead";
+        oldTrack.isActive = true;
+        auto riskTrack = oldTrack;
+        riskTrack.maxTruePeakDbTp = 0.1f;
+        riskTrack.stereoCorrelation = -0.5f;
+        riskTrack.compGrDb = -9.0f;
+        const auto cues = AIAutoPanAudioProcessor::formatMixSafetyCues({ riskTrack });
+        if (!cues.contains("held input peak") || !cues.contains("negative stereo correlation")
+            || !cues.contains("compressor reduction") || !cues.contains("not a rendered mix")
+            || !AIAutoPanAudioProcessor::formatMixSafetyCues({}).contains("not a pass"))
+            return 1;
         auto currentTrack = oldTrack;
-        if (!AIAutoPanAudioProcessor::describeAnalysisChanges({ oldTrack }, { currentTrack })
-                 .contains("No changes detected"))
+        bool changesDetected = true;
+        if (!AIAutoPanAudioProcessor::describeAnalysisChanges({ oldTrack }, { currentTrack }, &changesDetected)
+                 .contains("No changes detected") || changesDetected)
             return 1;
         currentTrack.aiBypassed = true;
         if (!AIAutoPanAudioProcessor::describeAnalysisChanges({ oldTrack }, { currentTrack })
@@ -1288,6 +1887,33 @@ int main(int argc, char* argv[])
             || !AIAutoPanAudioProcessor::describeAnalysisChanges({}, { currentTrack })
                     .contains("newly observed"))
             return 1;
+        currentTrack = oldTrack;
+        currentTrack.inputTrimDb = 1.0f;
+        currentTrack.phaseInverted = true;
+        currentTrack.bassMonoHz += 20.0f;
+        currentTrack.consoleFlavor = 1;
+        const auto controlsChanged = AIAutoPanAudioProcessor::describeAnalysisChanges(
+            { oldTrack }, { currentTrack }, &changesDetected);
+        if (!controlsChanged.contains("input trim")
+            || !controlsChanged.contains("phase settings")
+            || !controlsChanged.contains("bass mono settings")
+            || !controlsChanged.contains("console flavor")
+            || !controlsChanged.contains("Consider reanalyzing")
+            || !changesDetected)
+            return 1;
+        {
+            AIAutoPanAudioProcessorEditor editor(*processor);
+            AIAutoPanAudioProcessor::UIStateSnapshot notice;
+            if (!AIAutoPanTestAccess::analysisNotice(editor, notice).contains("unavailable"))
+                return 1;
+            notice.analysisChangeCheckAvailable = true;
+            notice.analysisChangesDetected = true;
+            if (!AIAutoPanTestAccess::analysisNotice(editor, notice).contains("reanalyzing"))
+                return 1;
+            notice.analysisChangesDetected = false;
+            if (!AIAutoPanTestAccess::analysisNotice(editor, notice).contains("Last Linked-Track Delivery"))
+                return 1;
+        }
         if (AIAutoPanAudioProcessor::analysisSyncInterval(1, false) != 1
             || AIAutoPanAudioProcessor::analysisSyncInterval(1, true) != 2
             || AIAutoPanAudioProcessor::analysisSyncInterval(60, true) != 3)
@@ -1301,6 +1927,66 @@ int main(int argc, char* argv[])
         const auto measured = processor->getSessionDiagnostics();
         return measured.contains("last audio callback")
             && measured.contains("not system CPU usage") ? 0 : 1;
+    }
+
+    if (argc > 1 && juce::String(argv[1]) == "--verify-section-selection")
+    {
+        auto processor = std::make_unique<AIAutoPanAudioProcessor>();
+        auto* selection = processor->getAPVTS().getParameter("sectionSceneSelection");
+        auto* morph = processor->getAPVTS().getParameter("sectionSceneMorph");
+        if (selection == nullptr || morph == nullptr
+            || processor->getAPVTS().getRawParameterValue("sectionSceneSelection")->load() != 0.0f)
+            return 1;
+        AIAutoPanTestAccess::setDistinctSectionGains(*processor);
+        morph->setValueNotifyingHost(1.0f);
+        selection->setValueNotifyingHost(selection->convertTo0to1(2.0f));
+        AIAutoPanTestAccess::tick(*processor);
+        if (AIAutoPanTestAccess::activeSection(*processor) != 1
+            || AIAutoPanTestAccess::morphedSectionGain(*processor) <= 0.0f
+            || processor->getUIStateSnapshot().sectionSceneSelection != 2
+            || !processor->getUIStateSnapshot().sectionSceneMorphActive)
+            return 1;
+        for (int i = 0; i < 80; ++i)
+            AIAutoPanTestAccess::tick(*processor);
+        const auto breakdownGain = AIAutoPanTestAccess::morphedSectionGain(*processor);
+        selection->setValueNotifyingHost(selection->convertTo0to1(3.0f));
+        AIAutoPanTestAccess::tick(*processor);
+        if (AIAutoPanTestAccess::activeSection(*processor) != 2
+            || AIAutoPanTestAccess::morphedSectionGain(*processor) >= breakdownGain)
+            return 1;
+        juce::MemoryBlock state;
+        processor->getStateInformation(state);
+        auto restored = std::make_unique<AIAutoPanAudioProcessor>();
+        restored->setStateInformation(state.getData(), static_cast<int>(state.getSize()));
+        if (restored->getAPVTS().getRawParameterValue("sectionSceneSelection")->load() != 3.0f)
+            return 1;
+        auto legacyXml = juce::AudioProcessor::getXmlFromBinary(state.getData(), static_cast<int>(state.getSize()));
+        if (legacyXml == nullptr)
+            return 1;
+        auto legacyTree = juce::ValueTree::fromXml(*legacyXml);
+        bool removed = false;
+        for (int i = legacyTree.getNumChildren() - 1; i >= 0; --i)
+        {
+            if (legacyTree.getChild(i).getProperty("id").toString() == "sectionSceneSelection")
+            {
+                legacyTree.removeChild(i, nullptr);
+                removed = true;
+            }
+        }
+        if (!removed)
+            return 1;
+        legacyXml = legacyTree.createXml();
+        if (legacyXml == nullptr)
+            return 1;
+        juce::MemoryBlock legacyState;
+        juce::AudioProcessor::copyXmlToBinary(*legacyXml, legacyState);
+        restored->setStateInformation(legacyState.getData(), static_cast<int>(legacyState.getSize()));
+        if (restored->getAPVTS().getRawParameterValue("sectionSceneSelection")->load() != 0.0f)
+            return 1;
+        selection->setValueNotifyingHost(selection->convertTo0to1(0.0f));
+        for (int i = 0; i < 20; ++i)
+            AIAutoPanTestAccess::tick(*processor);
+        return AIAutoPanTestAccess::activeSection(*processor) == 0 ? 0 : 1;
     }
 
     if (argc > 1 && juce::String(argv[1]) == "--verify-section-transition")
@@ -1353,6 +2039,597 @@ int main(int argc, char* argv[])
         directive.sectionTransitionMs = std::numeric_limits<float>::quiet_NaN();
         return AIAutoPanTestAccess::applyDirectiveReceipt(processor, directive) == aiautopan::DirectiveReceipt::Rejected
             ? 0 : 1;
+    }
+
+    if (argc > 1 && juce::String(argv[1]) == "--verify-section-audio")
+    {
+        struct TestPlayHead final : juce::AudioPlayHead
+        {
+            juce::Optional<PositionInfo> getPosition() const override { return position; }
+            PositionInfo position;
+        } playHead;
+        auto processor = std::make_unique<AIAutoPanAudioProcessor>();
+        processor->setNonRealtime(true);
+        processor->setPlayHead(&playHead);
+        processor->prepareToPlay(48000.0, 256);
+        auto* morph = processor->getAPVTS().getParameter("sectionSceneMorph");
+        auto* selection = processor->getAPVTS().getParameter("sectionSceneSelection");
+        if (morph == nullptr || selection == nullptr)
+            return 1;
+        morph->setValueNotifyingHost(morph->convertTo0to1(1.0f));
+        AIAutoPanTestAccess::setDistinctSectionGains(*processor);
+        aiautopan::SectionTimeline timeline;
+        timeline.enabled = true;
+        timeline.count = 2;
+        timeline.sections[0] = { 0.0, 4.0, 0 };
+        timeline.sections[1] = { 4.0, 8.0, 1 };
+        if (!processor->publishSectionTimeline(timeline))
+            return 1;
+        auto linked = std::make_unique<AIAutoPanAudioProcessor>();
+        auto* linkedMorph = linked->getAPVTS().getParameter("sectionSceneMorph");
+        if (linkedMorph == nullptr)
+            return 1;
+        linkedMorph->setValueNotifyingHost(linkedMorph->convertTo0to1(1.0f));
+        AIAutoPanTestAccess::setDistinctSectionGains(*linked);
+        AIAutoPanTestAccess::tick(*linked);
+        AIAutoPanTestAccess::tick(*linked);
+        if (!linked->getSectionTimeline().enabled || !linked->isSectionRenderReady())
+            return 1;
+        AIAutoPanTestAccess::tick(*processor);
+        AIAutoPanTestAccess::tick(*processor);
+        juce::MemoryBlock savedState;
+        processor->getStateInformation(savedState);
+        auto updated = std::make_unique<AIAutoPanAudioProcessor>();
+        updated->setStateInformation(savedState.getData(), static_cast<int>(savedState.getSize()));
+        auto updatedTimeline = timeline;
+        updatedTimeline.sections[1].scene = 0;
+        if (!updated->publishSectionTimeline(updatedTimeline))
+            return 1;
+        updated->setUserEq6OffsetDb(0, 3.0f);
+        updated->setNonRealtime(true);
+        updated->setPlayHead(&playHead);
+        updated->prepareToPlay(48000.0, 256);
+        playHead.position.setIsPlaying(true);
+        playHead.position.setBpm(120.0);
+        playHead.position.setPpqPosition(5.0);
+        playHead.position.setTimeInSamples(120000);
+        juce::AudioBuffer<float> updatedAudio(2, 256);
+        juce::MidiBuffer updatedMidi;
+        updatedAudio.clear();
+        updated->processBlock(updatedAudio, updatedMidi);
+        if (AIAutoPanTestAccess::audioSectionGain(*updated) != 0.0f
+            || AIAutoPanTestAccess::audioSectionEq(*updated) != 3.0f)
+            return 1;
+        auto changed = std::make_unique<AIAutoPanAudioProcessor>();
+        changed->setStateInformation(savedState.getData(), static_cast<int>(savedState.getSize()));
+        aiautopan::SharedTrackDirective newGain;
+        newGain.gainOnly = 1;
+        newGain.assignedGainDb = -3.0f;
+        if (!changed->isSectionRenderReady()
+            || AIAutoPanTestAccess::applyDirectiveReceipt(*changed, newGain) == aiautopan::DirectiveReceipt::Rejected
+            || changed->isSectionRenderReady())
+            return 1;
+        AIAutoPanTestAccess::tick(*changed);
+        AIAutoPanTestAccess::tick(*changed);
+        if (!changed->isSectionRenderReady())
+            return 1;
+        auto invalidXml = juce::AudioProcessor::getXmlFromBinary(savedState.getData(), static_cast<int>(savedState.getSize()));
+        if (invalidXml == nullptr)
+            return 1;
+        invalidXml->setAttribute("secTrim_0_gain", "nan");
+        invalidXml->setAttribute("secTrim_0_eq_0", "broken");
+        invalidXml->setAttribute("secTrim_0_tail", "inf");
+        juce::MemoryBlock invalidState;
+        juce::AudioProcessor::copyXmlToBinary(*invalidXml, invalidState);
+        auto invalid = std::make_unique<AIAutoPanAudioProcessor>();
+        invalid->setStateInformation(invalidState.getData(), static_cast<int>(invalidState.getSize()));
+        if (!invalid->hasInvalidSectionTrimState() || AIAutoPanTestAccess::sectionGain(*invalid) != 0.0f
+            || AIAutoPanTestAccess::sectionEq(*invalid) != 0.0f || AIAutoPanTestAccess::sectionTail(*invalid) != 1.0f)
+            return 1;
+        auto restored = std::make_unique<AIAutoPanAudioProcessor>();
+        restored->setStateInformation(savedState.getData(), static_cast<int>(savedState.getSize()));
+        restored->setNonRealtime(true);
+        restored->setPlayHead(&playHead);
+        restored->prepareToPlay(48000.0, 256);
+        playHead.position.setIsPlaying(true);
+        playHead.position.setBpm(120.0);
+        playHead.position.setPpqPosition(5.0);
+        playHead.position.setTimeInSamples(120000);
+        juce::AudioBuffer<float> restoredAudio(2, 256);
+        juce::MidiBuffer restoredMidi;
+        restoredAudio.clear();
+        restored->processBlock(restoredAudio, restoredMidi);
+        if (!AIAutoPanTestAccess::audioSectionActive(*restored)
+            || AIAutoPanTestAccess::audioSectionGain(*restored) != 2.0f)
+            return 1;
+        linked->setNonRealtime(true);
+        linked->setPlayHead(&playHead);
+        linked->prepareToPlay(48000.0, 256);
+        restoredAudio.clear();
+        linked->processBlock(restoredAudio, restoredMidi);
+        if (!AIAutoPanTestAccess::audioSectionActive(*linked)
+            || AIAutoPanTestAccess::audioSectionGain(*linked) != 2.0f)
+            return 1;
+        const auto renderLevel = [&](double startPpq) {
+            restored->prepareToPlay(48000.0, 256);
+            double energy = 0.0;
+            for (int block = 0; block < 240; ++block)
+            {
+                playHead.position.setPpqPosition(startPpq + block * 256.0 * 120.0 / (60.0 * 48000.0));
+                playHead.position.setTimeInSamples(static_cast<int64_t>(block) * 256);
+                for (int i = 0; i < 256; ++i)
+                {
+                    const float value = 0.01f * std::sin(static_cast<float>((block * 256 + i) * 0.031));
+                    restoredAudio.setSample(0, i, value);
+                    restoredAudio.setSample(1, i, value);
+                }
+                restored->processBlock(restoredAudio, restoredMidi);
+                if (block >= 160)
+                    for (int i = 0; i < 256; ++i)
+                    {
+                        const float value = restoredAudio.getSample(0, i);
+                        energy += static_cast<double>(value) * value;
+                    }
+            }
+            return energy;
+        };
+        const double dropEnergy = renderLevel(0.0);
+        const double breakdownEnergy = renderLevel(4.0);
+        if (!(dropEnergy > 0.0 && breakdownEnergy > dropEnergy * 1.2))
+            return 1;
+        double ppq = 3.995;
+        int64_t sample = 100000;
+        juce::AudioBuffer<float> audio(2, 256);
+        juce::MidiBuffer midi;
+        auto process = [&] {
+            playHead.position.setPpqPosition(ppq);
+            playHead.position.setTimeInSamples(sample);
+            audio.clear();
+            processor->processBlock(audio, midi);
+            ppq += 256.0 * 120.0 / (60.0 * 48000.0);
+            sample += 256;
+        };
+        process();
+        if (!AIAutoPanTestAccess::audioSectionActive(*processor)
+            || AIAutoPanTestAccess::audioSectionGain(*processor) != 0.0f)
+            return 1;
+        for (int i = 0; i < 300; ++i)
+            process();
+        if (AIAutoPanTestAccess::audioSectionGain(*processor) < 1.8f)
+            return 1;
+        // Some hosts keep sample time monotonic across a PPQ loop.
+        ppq = 1.0;
+        process();
+        if (AIAutoPanTestAccess::audioSectionGain(*processor) != 0.0f)
+            return 1;
+        ppq = 5.0;
+        process();
+        if (AIAutoPanTestAccess::audioSectionGain(*processor) != 2.0f)
+            return 1;
+        ppq = 1.0;
+        sample = 0;
+        process();
+        if (AIAutoPanTestAccess::audioSectionGain(*processor) != 0.0f)
+            return 1;
+        selection->setValueNotifyingHost(selection->convertTo0to1(3.0f));
+        for (int i = 0; i < 300; ++i)
+            process();
+        if (AIAutoPanTestAccess::audioSectionGain(*processor) > -1.8f)
+            return 1;
+        morph->setValueNotifyingHost(morph->convertTo0to1(0.0f));
+        for (int i = 0; i < 600; ++i)
+            process();
+        if (std::abs(AIAutoPanTestAccess::audioSectionGain(*processor)) > 0.01f)
+            return 1;
+        playHead.position.setIsPlaying(false);
+        process();
+        if (AIAutoPanTestAccess::audioSectionActive(*processor))
+            return 1;
+        selection->setValueNotifyingHost(selection->convertTo0to1(0.0f));
+        morph->setValueNotifyingHost(morph->convertTo0to1(1.0f));
+        playHead.position = juce::AudioPlayHead::PositionInfo {};
+        playHead.position.setIsPlaying(true);
+        ppq = 3.995;
+        process();
+        for (int i = 0; i < 300; ++i)
+            process();
+        if (AIAutoPanTestAccess::audioSectionGain(*processor) < 1.8f)
+            return 1;
+        ppq = 1.0;
+        process();
+        if (AIAutoPanTestAccess::audioSectionGain(*processor) != 0.0f)
+            return 1;
+        playHead.position = juce::AudioPlayHead::PositionInfo {};
+        playHead.position.setIsPlaying(true);
+        playHead.position.setTimeInSamples(sample);
+        audio.clear();
+        processor->processBlock(audio, midi);
+        return AIAutoPanTestAccess::audioSectionActive(*processor) ? 1 : 0;
+    }
+
+    if (argc > 1 && juce::String(argv[1]) == "--verify-section-state-concurrency")
+    {
+        auto processor = std::make_unique<AIAutoPanAudioProcessor>();
+        auto* morph = processor->getAPVTS().getParameter("sectionSceneMorph");
+        if (morph == nullptr)
+            return 1;
+        morph->setValueNotifyingHost(morph->convertTo0to1(1.0f));
+        std::atomic<bool> go { false };
+        std::thread writer([&] {
+            while (!go.load(std::memory_order_acquire)) {}
+            for (int i = 0; i < 50000; ++i)
+                processor->setUserEq6OffsetDb(0, (i & 1) != 0 ? 4.0f : -4.0f);
+        });
+        go.store(true, std::memory_order_release);
+        bool consistent = true;
+        for (int i = 0; i < 500; ++i)
+        {
+            juce::MemoryBlock state;
+            processor->getStateInformation(state);
+            auto xml = juce::AudioProcessor::getXmlFromBinary(state.getData(), static_cast<int>(state.getSize()));
+            if (xml == nullptr || !xml->hasAttribute("userEq6Off_0") || !xml->hasAttribute("secTrim_0_eq_0")
+                || xml->getDoubleAttribute("userEq6Off_0") != xml->getDoubleAttribute("secTrim_0_eq_0"))
+            {
+                consistent = false;
+                break;
+            }
+        }
+        writer.join();
+        return consistent ? 0 : 1;
+    }
+
+    if (argc > 1 && juce::String(argv[1]) == "--verify-section-timeline")
+    {
+        auto master = std::make_unique<AIAutoPanAudioProcessor>();
+        auto track = std::make_unique<AIAutoPanAudioProcessor>();
+        aiautopan::SectionTimeline timeline;
+        timeline.enabled = true;
+        timeline.count = 2;
+        timeline.sections[0] = { 0.0, 4.0, 0 };
+        timeline.sections[1] = { 4.0, 8.0, 1 };
+        if (!aiautopan::isValidSectionTimeline(timeline)
+            || aiautopan::sectionTimelineSceneAt(timeline, 3.999) != 0
+            || aiautopan::sectionTimelineSceneAt(timeline, 4.0) != 1
+            || aiautopan::sectionTimelineSceneAt(timeline, 8.0) != -1)
+            return 1;
+        aiautopan::SectionTimelineCapture capture;
+        capture.add(0.0, 0);
+        capture.add(0.5, 0);
+        capture.add(1.0, 1);
+        capture.add(1.5, 1);
+        const auto detected = capture.snapshot();
+        if (detected.count != 2 || detected.sections[0].endPpq != 1.0
+            || detected.sections[1].startPpq != 1.0 || detected.sections[1].endPpq != 1.5)
+            return 1;
+        capture.add(0.0, 0);
+        capture.add(2.0, 0);
+        if (!capture.interrupted || capture.snapshot().count != 2)
+            return 1;
+        aiautopan::SectionTimelineCapture fullCapture;
+        for (int i = 0; i <= static_cast<int>(aiautopan::kMaxTimelineSections); ++i)
+            fullCapture.add(i * 0.1, i % 2);
+        if (!fullCapture.interrupted || fullCapture.snapshot().count > aiautopan::kMaxTimelineSections)
+            return 1;
+        auto invalid = timeline;
+        invalid.sections[1].startPpq = 3.0;
+        if (aiautopan::isValidSectionTimeline(invalid) || master->publishSectionTimeline(invalid))
+            return 1;
+        invalid = timeline;
+        invalid.sections[0].endPpq = std::numeric_limits<double>::quiet_NaN();
+        if (aiautopan::isValidSectionTimeline(invalid) || master->publishSectionTimeline(invalid))
+            return 1;
+        AIAutoPanTestAccess::tick(*master);
+        AIAutoPanTestAccess::tick(*track);
+        if (!master->publishSectionTimeline(timeline))
+            return 1;
+        if (!master->getSectionTimelineDeliveryReport().contains("waiting"))
+            return 1;
+        {
+            AIAutoPanAudioProcessorEditor editor(*master);
+            if (!AIAutoPanTestAccess::editSectionTimelineRows(editor))
+                return 1;
+        }
+        AIAutoPanTestAccess::setHostPpq(*track, 3.5);
+        AIAutoPanTestAccess::tick(*track);
+        AIAutoPanTestAccess::tick(*track);
+        if (!master->getSectionTimelineDeliveryReport().contains("prepared"))
+            return 1;
+        if (!track->getSectionTimeline().enabled || AIAutoPanTestAccess::activeSection(*track) != 1)
+            return 1;
+        auto* selection = track->getAPVTS().getParameter("sectionSceneSelection");
+        if (selection == nullptr)
+            return 1;
+        selection->setValueNotifyingHost(selection->convertTo0to1(3.0f));
+        AIAutoPanTestAccess::tick(*track);
+        if (AIAutoPanTestAccess::activeSection(*track) != 2)
+            return 1;
+        selection->setValueNotifyingHost(selection->convertTo0to1(0.0f));
+        AIAutoPanTestAccess::setHostPpq(*track, 3.5, false);
+        for (int i = 0; i < 13; ++i)
+            AIAutoPanTestAccess::tick(*track);
+        if (AIAutoPanTestAccess::activeSection(*track) != 0)
+            return 1;
+        juce::MemoryBlock state;
+        track->getStateInformation(state);
+        auto restored = std::make_unique<AIAutoPanAudioProcessor>();
+        restored->setStateInformation(state.getData(), static_cast<int>(state.getSize()));
+        const auto saved = restored->getSectionTimeline();
+        if (!saved.enabled || saved.count != 2 || saved.sections[1].startPpq != 3.0
+            || saved.sections[1].scene != 1)
+            return 1;
+        auto xml = juce::AudioProcessor::getXmlFromBinary(state.getData(), static_cast<int>(state.getSize()));
+        auto* timelineXml = xml != nullptr ? xml->getChildByName("SectionTimeline") : nullptr;
+        auto* sectionXml = timelineXml != nullptr ? timelineXml->getChildByName("Section") : nullptr;
+        if (sectionXml == nullptr)
+            return 1;
+        sectionXml->setAttribute("startPpq", "invalid");
+        juce::MemoryBlock invalidState;
+        juce::AudioProcessor::copyXmlToBinary(*xml, invalidState);
+        restored->setStateInformation(invalidState.getData(), static_cast<int>(invalidState.getSize()));
+        if (restored->getSectionTimeline().enabled || !restored->hasInvalidSectionTimelineState())
+            return 1;
+        timeline.enabled = false;
+        if (!master->publishSectionTimeline(timeline))
+            return 1;
+        AIAutoPanTestAccess::tick(*track);
+        return !track->getSectionTimeline().enabled ? 0 : 1;
+    }
+
+    if (argc > 1 && juce::String(argv[1]) == "--verify-proposal-undo-guard")
+    {
+        using Result = AIAutoPanAudioProcessor::ProposalUndoResult;
+        auto processor = std::make_unique<AIAutoPanAudioProcessor>();
+        auto* pan = processor->getAPVTS().getParameter("manualPan");
+        if (pan == nullptr || processor->undoLastReceivedProposal() != Result::NoProposal
+            || processor->redoLastReceivedProposal() != Result::NoProposal)
+            return 1;
+        auto setPan = [&](float value) { pan->setValueNotifyingHost(pan->convertTo0to1(value)); };
+        auto panIs = [&](float value) {
+            return std::abs(processor->getAPVTS().getRawParameterValue("manualPan")->load() - value) < 0.01f;
+        };
+        aiautopan::SharedTrackDirective directive;
+        directive.valid = 1;
+        directive.staticMixLock = 1;
+        directive.assignedPan = 0.6f;
+        setPan(-0.4f);
+        if (AIAutoPanTestAccess::applyGuardedDirective(*processor, directive, 1)
+                != aiautopan::DirectiveReceipt::Accepted
+            || !panIs(0.6f) || processor->undoLastReceivedProposal(2) != Result::NoProposal
+            || !panIs(0.6f) || processor->undoLastReceivedProposal() != Result::Restored
+            || !panIs(-0.4f) || processor->undoLastReceivedProposal() != Result::NoProposal)
+            return 1;
+        if (processor->redoLastReceivedProposal(2) != Result::NoProposal || !panIs(-0.4f)
+            || processor->redoLastReceivedProposal() != Result::Restored || !panIs(0.6f)
+            || processor->redoLastReceivedProposal() != Result::NoProposal
+            || processor->undoLastReceivedProposal() != Result::Restored || !panIs(-0.4f))
+            return 1;
+        setPan(-0.2f);
+        if (processor->redoLastReceivedProposal() != Result::Changed || !panIs(-0.2f))
+            return 1;
+        setPan(-0.4f);
+        AIAutoPanTestAccess::redoLocal(*processor);
+        if (!panIs(0.6f))
+            return 1;
+        setPan(-0.4f);
+        if (AIAutoPanTestAccess::applyGuardedDirective(*processor, directive, 2)
+                != aiautopan::DirectiveReceipt::Accepted)
+            return 1;
+        std::thread automation([&] { setPan(0.2f); });
+        automation.join();
+        if (processor->undoLastReceivedProposal() != Result::Changed || !panIs(0.2f))
+            return 1;
+        if (AIAutoPanTestAccess::applyGuardedDirective(*processor, directive, 3)
+                != aiautopan::DirectiveReceipt::Accepted)
+            return 1;
+        AIAutoPanTestAccess::saveUndo(*processor);
+        setPan(-0.1f);
+        if (processor->undoLastReceivedProposal() != Result::Changed || !panIs(-0.1f))
+            return 1;
+        if (AIAutoPanTestAccess::applyGuardedDirective(*processor, directive, 6)
+                != aiautopan::DirectiveReceipt::Accepted)
+            return 1;
+        processor->setCustomTrackName("Changed track name");
+        if (processor->undoLastReceivedProposal() != Result::Changed)
+            return 1;
+        processor->setBlockIncomingMasterDirectives(true);
+        if (AIAutoPanTestAccess::applyGuardedDirective(*processor, directive, 4)
+                != aiautopan::DirectiveReceipt::Blocked
+            || processor->undoLastReceivedProposal() != Result::Changed || !panIs(0.6f))
+            return 1;
+        processor->setBlockIncomingMasterDirectives(false);
+        if (AIAutoPanTestAccess::applyGuardedDirective(*processor, directive, 5)
+                != aiautopan::DirectiveReceipt::Accepted)
+            return 1;
+        juce::MemoryBlock state;
+        processor->getStateInformation(state);
+        processor->setStateInformation(state.getData(), static_cast<int>(state.getSize()));
+        if (processor->undoLastReceivedProposal() != Result::NoProposal)
+            return 1;
+        if (AIAutoPanTestAccess::applyGuardedDirective(*processor, directive, 7)
+                != aiautopan::DirectiveReceipt::Accepted
+            || AIAutoPanTestAccess::applyDirectiveWithInterleavedUndo(*processor, directive, 8)
+                != aiautopan::DirectiveReceipt::Accepted
+            || processor->undoLastReceivedProposal() != Result::NoProposal
+            || !panIs(0.6f))
+            return 1;
+        return 0;
+    }
+
+    if (argc > 1 && juce::String(argv[1]) == "--verify-stop-track-delivery")
+    {
+        auto sender = std::make_unique<AIAutoPanAudioProcessor>();
+        auto first = std::make_unique<AIAutoPanAudioProcessor>();
+        auto waiting = std::make_unique<AIAutoPanAudioProcessor>();
+        std::vector<aiautopan::MixTrackSnapshot> tracks;
+        for (auto* p : { first.get(), waiting.get() })
+        {
+            p->prepareToPlay(48000.0, 256);
+            AIAutoPanTestAccess::tick(*p);
+            auto* pan = p->getAPVTS().getParameter("manualPan");
+            pan->setValueNotifyingHost(pan->convertTo0to1(-0.4f));
+            aiautopan::MixTrackSnapshot track;
+            track.instanceId = AIAutoPanTestAccess::instanceId(*p);
+            track.trackName = p == first.get() ? "First" : "Waiting";
+            track.role = aiautopan::InstrumentRole::VocalLead;
+            track.roleConfidence = 0.9f;
+            track.isActive = true;
+            track.rmsLinear = 0.1f;
+            track.rmsDb = -20.0f;
+            track.bandEnergies.fill(0.125f);
+            track.bands24.fill(0.2f);
+            tracks.push_back(track);
+        }
+        if (!AIAutoPanTestAccess::stageTracks(*sender, tracks) || !AIAutoPanTestAccess::sendStaged(*sender))
+            return 1;
+        const auto epoch = sender->getLastMixDeliveryEpoch();
+        AIAutoPanTestAccess::tick(*first);
+        if (sender->sendProposalHistory(false) || sender->stopWaitingForMixDelivery(epoch + 1)
+            || !sender->stopWaitingForMixDelivery(epoch) || sender->stopWaitingForMixDelivery(epoch)
+            || !sender->getLastMixDeliveryReport().contains("stopped waiting; outcome unknown"))
+            return 1;
+        AIAutoPanTestAccess::tick(*waiting);
+        if (std::abs(waiting->getAPVTS().getRawParameterValue("manualPan")->load() + 0.4f) > 0.01f
+            || !sender->sendProposalHistory(false))
+            return 1;
+        AIAutoPanTestAccess::tick(*first);
+        AIAutoPanTestAccess::tick(*waiting);
+        return std::abs(first->getAPVTS().getRawParameterValue("manualPan")->load() + 0.4f) < 0.01f
+            && sender->getLastProposalHistoryDeliveryReport().contains("proposal delivery unconfirmed; not targeted") ? 0 : 1;
+    }
+
+    if (argc > 1 && juce::String(argv[1]) == "--verify-proposal-history")
+    {
+        auto sender = std::make_unique<AIAutoPanAudioProcessor>();
+        auto first = std::make_unique<AIAutoPanAudioProcessor>();
+        auto changed = std::make_unique<AIAutoPanAudioProcessor>();
+        auto blocked = std::make_unique<AIAutoPanAudioProcessor>();
+        for (auto* p : { first.get(), changed.get(), blocked.get() })
+        {
+            p->prepareToPlay(48000.0, 256);
+            AIAutoPanTestAccess::tick(*p);
+            auto* pan = p->getAPVTS().getParameter("manualPan");
+            pan->setValueNotifyingHost(pan->convertTo0to1(-0.4f));
+        }
+        std::vector<aiautopan::MixTrackSnapshot> tracks;
+        for (auto* p : { first.get(), changed.get(), blocked.get() })
+        {
+            aiautopan::MixTrackSnapshot track;
+            track.instanceId = AIAutoPanTestAccess::instanceId(*p);
+            track.trackName = p == first.get() ? "First" : p == changed.get() ? "Changed" : "Blocked";
+            track.role = aiautopan::InstrumentRole::VocalLead;
+            track.roleConfidence = 0.9f;
+            track.isActive = true;
+            track.rmsLinear = 0.1f;
+            track.rmsDb = -20.0f;
+            track.bandEnergies.fill(0.125f);
+            track.bands24.fill(0.2f);
+            tracks.push_back(track);
+        }
+        blocked->setBlockIncomingMasterDirectives(true);
+        if (!AIAutoPanTestAccess::stageTracks(*sender, tracks)
+            || !AIAutoPanTestAccess::sendStaged(*sender)
+            || sender->sendProposalHistory(false))
+            return 1;
+        for (auto* p : { first.get(), changed.get(), blocked.get() })
+            AIAutoPanTestAccess::tick(*p);
+        const auto firstPost = first->getAPVTS().getRawParameterValue("manualPan")->load();
+        auto* changedPan = changed->getAPVTS().getParameter("manualPan");
+        changedPan->setValueNotifyingHost(changedPan->convertTo0to1(0.95f));
+        if (!sender->sendProposalHistory(false) || sender->sendProposalHistory(true))
+            return 1;
+        for (auto* p : { first.get(), changed.get(), blocked.get() })
+            AIAutoPanTestAccess::tick(*p);
+        const auto undoReport = sender->getLastProposalHistoryDeliveryReport();
+        if (!undoReport.contains("First") || !undoReport.contains("restored guarded snapshot")
+            || !undoReport.contains("state changed; not restored")
+            || !undoReport.contains("proposal blocked; not targeted")
+            || std::abs(first->getAPVTS().getRawParameterValue("manualPan")->load() + 0.4f) > 0.01f
+            || std::abs(changed->getAPVTS().getRawParameterValue("manualPan")->load() - 0.95f) > 0.01f
+            || !sender->sendProposalHistory(true))
+            return 1;
+        for (auto* p : { first.get(), changed.get(), blocked.get() })
+            AIAutoPanTestAccess::tick(*p);
+        const auto redoReport = sender->getLastProposalHistoryDeliveryReport();
+        if (!(redoReport.contains("Latest proposal Redo") && redoReport.contains("restored guarded snapshot")
+            && redoReport.contains("previous restore not confirmed; not targeted")
+            && std::abs(first->getAPVTS().getRawParameterValue("manualPan")->load() - firstPost) < 0.01f
+            && std::abs(changed->getAPVTS().getRawParameterValue("manualPan")->load() - 0.95f) < 0.01f))
+            return 1;
+        if (!AIAutoPanTestAccess::stageTracks(*sender, tracks)
+            || !AIAutoPanTestAccess::sendStaged(*sender))
+            return 1;
+        for (auto* p : { first.get(), changed.get(), blocked.get() })
+            AIAutoPanTestAccess::tick(*p);
+        const auto secondPost = changed->getAPVTS().getRawParameterValue("manualPan")->load();
+        if (!sender->sendProposalHistory(false))
+            return 1;
+        const auto waitingEpoch = sender->getLastProposalHistoryEpoch();
+        AIAutoPanTestAccess::tick(*first);
+        if (sender->stopWaitingForProposalHistory(waitingEpoch + 1)
+            || !sender->stopWaitingForProposalHistory(waitingEpoch)
+            || sender->stopWaitingForProposalHistory(waitingEpoch)
+            || !sender->getLastProposalHistoryDeliveryReport().contains("stopped waiting; outcome unknown"))
+            return 1;
+        AIAutoPanTestAccess::tick(*changed);
+        if (std::abs(changed->getAPVTS().getRawParameterValue("manualPan")->load() - secondPost) > 0.01f
+            || !sender->sendProposalHistory(true))
+            return 1;
+        for (auto* p : { first.get(), changed.get(), blocked.get() })
+            AIAutoPanTestAccess::tick(*p);
+        return sender->getLastProposalHistoryDeliveryReport().contains("previous restore not confirmed; not targeted")
+            && std::abs(changed->getAPVTS().getRawParameterValue("manualPan")->load() - secondPost) < 0.01f ? 0 : 1;
+    }
+
+    if (argc > 1 && juce::String(argv[1]) == "--verify-linked-undo-once")
+    {
+        auto sender = std::make_unique<AIAutoPanAudioProcessor>();
+        auto receiver = std::make_unique<AIAutoPanAudioProcessor>();
+        auto noSnapshot = std::make_unique<AIAutoPanAudioProcessor>();
+        auto setPan = [](AIAutoPanAudioProcessor& processor, float value) {
+            auto* parameter = processor.getAPVTS().getParameter("manualPan");
+            parameter->setValueNotifyingHost(parameter->convertTo0to1(value));
+        };
+        auto panIs = [](AIAutoPanAudioProcessor& processor, float value) {
+            return std::abs(processor.getAPVTS().getRawParameterValue("manualPan")->load() - value) < 0.01f;
+        };
+        AIAutoPanTestAccess::tick(*sender);
+        AIAutoPanTestAccess::tick(*receiver);
+        AIAutoPanTestAccess::tick(*noSnapshot);
+        for (auto* processor : { sender.get(), receiver.get() })
+        {
+            setPan(*processor, -0.5f);
+            AIAutoPanTestAccess::saveUndo(*processor);
+            setPan(*processor, 0.1f);
+            AIAutoPanTestAccess::saveUndo(*processor);
+            setPan(*processor, 0.7f);
+        }
+        if (!sender->undoLastMixAction())
+            return 1;
+        if (!sender->getLastHistoryDeliveryReport().contains("waiting for response"))
+            return 1;
+        for (int i = 0; i < 4; ++i)
+        {
+            AIAutoPanTestAccess::tick(*sender);
+            AIAutoPanTestAccess::tick(*receiver);
+            AIAutoPanTestAccess::tick(*noSnapshot);
+        }
+        const auto undoReport = sender->getLastHistoryDeliveryReport();
+        if (!panIs(*sender, 0.1f) || !panIs(*receiver, 0.1f)
+            || !undoReport.contains("restored a local snapshot") || !undoReport.contains("no local snapshot"))
+            return 1;
+        if (!sender->redoLastMixAction())
+            return 1;
+        for (int i = 0; i < 4; ++i)
+        {
+            AIAutoPanTestAccess::tick(*sender);
+            AIAutoPanTestAccess::tick(*receiver);
+            AIAutoPanTestAccess::tick(*noSnapshot);
+        }
+        const auto redoReport = sender->getLastHistoryDeliveryReport();
+        return panIs(*sender, 0.7f) && panIs(*receiver, 0.7f)
+            && redoReport.contains("Latest linked Redo")
+            && redoReport.contains("restored a local snapshot")
+            && redoReport.contains("no local snapshot") ? 0 : 1;
     }
 
     if (argc > 1 && juce::String(argv[1]) == "--verify-undo-coalescing")
@@ -1531,6 +2808,9 @@ int main(int argc, char* argv[])
         settings.sectionStats[0].activeFrames = 100;
         settings.sectionStats[0].sectionFrames[0] = 50;
         settings.sectionStats[0].activeFrac[0] = 0.5f;
+        settings.sectionStats[0].sectionFrames[1] = 50;
+        settings.sectionStats[0].rmsRatio[0] = 1.2f;
+        settings.sectionStats[0].rmsRatio[1] = 0.5f;
         if (!AIAutoPanTestAccess::stage(processor, track, settings))
             return 1;
         AIAutoPanTestAccess::setStagedSections(processor);
@@ -1538,7 +2818,8 @@ int main(int argc, char* argv[])
         if (choices.size() != 1 || choices[0].included || !choices[0].blocksMasterDirectives
             || !choices[0].evidenceSummary.contains("Stronger evidence")
             || !choices[0].analysisCoverage.contains("Drop: 2.0 s (sufficient)")
-            || !choices[0].analysisCoverage.contains("Breakdown: 0.0 s (not observed)")
+            || !choices[0].analysisCoverage.contains("Breakdown: 2.0 s (sufficient)")
+            || !choices[0].analysisCoverage.contains("Breakdown averaged at least 6 dB quieter than Drop")
             || !choices[0].profileComparison.contains("Conservative")
             || !choices[0].profileComparison.contains("Balanced")
             || !choices[0].profileComparison.contains("Creative")
@@ -1661,6 +2942,176 @@ int main(int argc, char* argv[])
             return 1;
         processor.toggleMasterListenAndMix();
         return !AIAutoPanTestAccess::listening(processor) && processor.hasPendingWholeSongReview() ? 0 : 1;
+    }
+
+    if (argc > 1 && juce::String(argv[1]) == "--verify-passage-matching")
+    {
+        const auto directory = juce::File::getSpecialLocation(juce::File::tempDirectory)
+            .getChildFile("Smartass passage-match-test " + juce::Uuid().toString());
+        if (directory.exists() || directory.createDirectory().failed())
+            return 1;
+        const auto run = [&directory]() {
+            const auto beforeFile = directory.getChildFile("before.wav");
+            const auto afterFile = directory.getChildFile("after.wav");
+            const auto repeatedFile = directory.getChildFile("repeated.wav");
+            const auto silentFile = directory.getChildFile("silent.wav");
+            const auto writeFixture = [](const juce::File& file, int rate, int seconds, bool silent, bool repeated, int shift) {
+                juce::WavAudioFormat format;
+                auto stream = file.createOutputStream();
+                if (!stream)
+                    return false;
+                auto writer = std::unique_ptr<juce::AudioFormatWriter>(
+                    format.createWriterFor(stream.get(), static_cast<double>(rate), 1, 32, {}, 0));
+                if (!writer)
+                    return false;
+                stream.release();
+                juce::AudioBuffer<float> audio(1, rate * seconds);
+                for (int i = 0; i < audio.getNumSamples(); ++i)
+                {
+                    int source = i - shift * rate;
+                    if (repeated && source >= 8 * rate)
+                        source -= 8 * rate;
+                    float value = 0.0f;
+                    if (!silent && source >= 0 && source < 8 * rate)
+                    {
+                        const auto frame = static_cast<uint32_t>(source / (rate / 10));
+                        const auto hash = (frame * 2654435761u) ^ (frame * frame * 2246822519u);
+                        const float amplitude = 0.05f + 0.2f * static_cast<float>(hash % 1000u) / 1000.0f;
+                        value = amplitude * std::sin(juce::MathConstants<float>::twoPi * 200.0f
+                            * static_cast<float>(source) / static_cast<float>(rate));
+                        if (shift != 0)
+                            value *= 0.5f;
+                    }
+                    audio.setSample(0, i, value);
+                }
+                return writer->writeFromAudioSampleBuffer(audio, 0, audio.getNumSamples());
+            };
+            if (!writeFixture(beforeFile, 8000, 8, false, false, 0)
+                || !writeFixture(afterFile, 44100, 12, false, false, 2)
+                || !writeFixture(repeatedFile, 8000, 18, false, true, 2)
+                || !writeFixture(silentFile, 8000, 8, true, false, 0))
+                return false;
+            const auto match = aiautopan::findMatchingPassage(beforeFile, afterFile, 1.0, 2.0, 4.0);
+            const auto repeated = aiautopan::findMatchingPassage(beforeFile, repeatedFile, 1.0, 5.0, 4.0);
+            const auto silence = aiautopan::findMatchingPassage(silentFile, afterFile, 0.0, 0.0, 3.0);
+            const auto invalid = aiautopan::findMatchingPassage(beforeFile, afterFile, 7.0, 0.0, 3.0);
+            const auto tooLong = aiautopan::findMatchingPassage(beforeFile, afterFile, 0.0, 0.0, 61.0);
+            std::atomic<bool> cancel { true };
+            const auto cancelled = aiautopan::findMatchingPassage(beforeFile, afterFile, 1.0, 2.0, 4.0, &cancel);
+            return match.valid && !match.ambiguous && std::abs(match.afterStartSeconds - 3.0) < 0.01
+                && match.similarity > 0.99 && repeated.valid && repeated.ambiguous
+                && !silence.valid && silence.error.isNotEmpty()
+                && !invalid.valid && !tooLong.valid && cancelled.cancelled;
+        };
+        const bool passed = run();
+        const bool cleaned = directory.deleteRecursively();
+        return passed && cleaned ? 0 : 1;
+    }
+
+    if (argc > 1 && juce::String(argv[1]) == "--verify-passage-comparison")
+    {
+        const auto directory = juce::File::getSpecialLocation(juce::File::tempDirectory)
+            .getChildFile("Smartass passage-test " + juce::Uuid().toString());
+        if (directory.exists() || directory.createDirectory().failed())
+            return 1;
+        const auto run = [&directory]() {
+            const auto file = directory.getChildFile("two-levels.wav");
+            const auto otherRateFile = directory.getChildFile("other-rate.wav");
+            {
+                juce::WavAudioFormat format;
+                auto stream = file.createOutputStream();
+                if (!stream)
+                    return false;
+                auto writer = std::unique_ptr<juce::AudioFormatWriter>(
+                    format.createWriterFor(stream.get(), 8000.0, 1, 32, {}, 0));
+                if (!writer)
+                    return false;
+                stream.release();
+                juce::AudioBuffer<float> audio(1, 64000);
+                for (int i = 0; i < audio.getNumSamples(); ++i)
+                    audio.setSample(0, i, (i < 32000 ? 0.1f : 0.2f)
+                        * std::sin(juce::MathConstants<float>::twoPi * 440.0f * static_cast<float>(i) / 8000.0f));
+                if (!writer->writeFromAudioSampleBuffer(audio, 0, audio.getNumSamples()))
+                    return false;
+            }
+            {
+                juce::WavAudioFormat format;
+                auto stream = otherRateFile.createOutputStream();
+                if (!stream)
+                    return false;
+                auto writer = std::unique_ptr<juce::AudioFormatWriter>(
+                    format.createWriterFor(stream.get(), 44100.0, 1, 32, {}, 0));
+                if (!writer)
+                    return false;
+                stream.release();
+                juce::AudioBuffer<float> audio(1, 5 * 44100);
+                for (int i = 0; i < audio.getNumSamples(); ++i)
+                    audio.setSample(0, i, 0.2f * std::sin(juce::MathConstants<float>::twoPi * 440.0f
+                                                          * static_cast<float>(i) / 44100.0f));
+                if (!writer->writeFromAudioSampleBuffer(audio, 0, audio.getNumSamples()))
+                    return false;
+            }
+            const aiautopan::RenderAnalysisRange first { 0.0, 3.0 };
+            const aiautopan::RenderAnalysisRange second { 4.0, 3.0 };
+            const aiautopan::RenderAnalysisRange pastEnd { 6.0, 3.0 };
+            const aiautopan::RenderAnalysisRange tooShort { 0.0, 2.0 };
+            const aiautopan::RenderAnalysisRange invalid { -1.0, 3.0 };
+            const aiautopan::RenderAnalysisRange notFinite { std::numeric_limits<double>::quiet_NaN(), 3.0 };
+            const aiautopan::RenderAnalysisRange infinity { 0.0, std::numeric_limits<double>::infinity() };
+            const auto analyze = [&file](const aiautopan::RenderAnalysisRange& range) {
+                return aiautopan::RenderVerificationAnalyzer::analyzeFile(file, -14.0f, false, 0.0f, nullptr, &range);
+            };
+            const auto before = analyze(first);
+            const auto after = analyze(second);
+            const aiautopan::RenderAnalysisRange otherRateRange { 1.0, 3.0 };
+            const auto otherRate = aiautopan::RenderVerificationAnalyzer::analyzeFile(
+                otherRateFile, -14.0f, false, 0.0f, nullptr, &otherRateRange);
+            const auto summary = aiautopan::RenderVerificationAnalyzer::createComparisonSummary(before, after);
+            const auto report = aiautopan::RenderVerificationAnalyzer::createComparisonMarkdownReport(before, after);
+            juce::MemoryBlock sourceBytes, sourceBytesAfter;
+            if (!file.loadFileAsData(sourceBytes))
+                return false;
+            const auto exportResult = aiautopan::exportMatchedRenders(file, file, before, after, directory);
+            juce::AudioFormatManager formats;
+            formats.registerBasicFormats();
+            std::unique_ptr<juce::AudioFormatReader> beforeOut(formats.createReaderFor(exportResult.beforeFile));
+            std::unique_ptr<juce::AudioFormatReader> afterOut(formats.createReaderFor(exportResult.afterFile));
+            juce::AudioBuffer<float> beforeSamples(1, 200), afterSamples(1, 200);
+            if (!beforeOut || !afterOut || beforeOut->lengthInSamples != 24000 || afterOut->lengthInSamples != 24000
+                || !beforeOut->read(&beforeSamples, 0, 200, 1000, true, false)
+                || !afterOut->read(&afterSamples, 0, 200, 1000, true, false))
+                return false;
+            float maxDifference = 0.0f;
+            for (int i = 0; i < 200; ++i)
+                maxDifference = std::max(maxDifference,
+                    std::abs(beforeSamples.getSample(0, i) - afterSamples.getSample(0, i)));
+            auto invalidRange = before;
+            invalidRange.startSample = -1;
+            const auto invalidExport = aiautopan::exportMatchedRenders(file, file, invalidRange, after, directory);
+            const auto mixedRateExport = aiautopan::exportMatchedRenders(file, otherRateFile, before, otherRate, directory);
+            std::unique_ptr<juce::AudioFormatReader> mixedRateOut(formats.createReaderFor(mixedRateExport.afterFile));
+            return before.valid && after.valid && before.isExcerpt && after.isExcerpt
+                && before.spectralBalanceAvailable && !before.upperMidBalanceAvailable
+                && otherRate.spectralBalanceAvailable && otherRate.upperMidBalanceAvailable
+                && before.startSample == 0 && after.startSample == 32000
+                && before.sampleCount == 24000 && after.sampleCount == 24000
+                && std::abs((after.integratedLufs - before.integratedLufs) - 6.0206f) < 0.1f
+                && summary.contains("4.000 s start") && summary.contains("complete render")
+                && report.contains("Passage limitation") && report.contains("3.000 s duration")
+                && !analyze(pastEnd).valid && !analyze(tooShort).valid && !analyze(invalid).valid
+                && !analyze(notFinite).valid && !analyze(infinity).valid
+                && exportResult.success && std::abs(exportResult.afterGainDb + 6.0206f) < 0.1f
+                && std::abs(exportResult.measuredDifferenceLu) < 0.1f && maxDifference < 0.001f
+                && otherRate.valid && otherRate.startSample == 44100 && otherRate.sampleCount == 132300
+                && mixedRateExport.success && mixedRateOut != nullptr
+                && mixedRateOut->sampleRate == 44100.0 && mixedRateOut->lengthInSamples == 132300
+                && std::abs(mixedRateExport.measuredDifferenceLu) < 0.1f
+                && file.loadFileAsData(sourceBytesAfter) && sourceBytes == sourceBytesAfter
+                && !invalidExport.success && invalidExport.error.isNotEmpty();
+        };
+        const bool passed = run();
+        const bool cleaned = directory.deleteRecursively();
+        return passed && cleaned ? 0 : 1;
     }
 
     if (argc > 1 && juce::String(argv[1]) == "--verify-matched-render")
@@ -1814,10 +3265,144 @@ int main(int argc, char* argv[])
             if (end.underrun || end.readError || end.playing || position != static_cast<double>(length)
                 || left[0] != -0.5f || left[1] != 0.0f)
                 return false;
+
+            const auto tonesFile = directory.getChildFile("downsample-tones.wav");
+            {
+                juce::WavAudioFormat format;
+                auto stream = tonesFile.createOutputStream();
+                auto writer = std::unique_ptr<juce::AudioFormatWriter>(stream != nullptr
+                    ? format.createWriterFor(stream.get(), 96000.0, 2, 24, {}, 0) : nullptr);
+                if (!writer)
+                    return false;
+                stream.release();
+                juce::AudioBuffer<float> tones(2, 96000);
+                for (int i = 0; i < tones.getNumSamples(); ++i)
+                {
+                    tones.setSample(0, i, 0.8f * std::sin(2.0 * juce::MathConstants<double>::pi * 1000.0 * i / 96000.0));
+                    tones.setSample(1, i, 0.8f * std::sin(2.0 * juce::MathConstants<double>::pi * 30000.0 * i / 96000.0));
+                }
+                if (!writer->writeFromAudioSampleBuffer(tones, 0, tones.getNumSamples()))
+                    return false;
+            }
+            auto tones = aiautopan::StandaloneStreamingSource::open(tonesFile);
+            if (!tones)
+                return false;
+            AIAutoPanAudioProcessor warmupRecorder;
+            warmupRecorder.prepareToPlay(8000.0, 256);
+            if (!warmupRecorder.loadStandaloneAudioFile(tonesFile)
+                || !warmupRecorder.startStandaloneRecordWav(directory.getChildFile("warmup-recording.wav")))
+                return false;
+            juce::AudioBuffer<float> warmupBlock(2, 256);
+            warmupBlock.clear();
+            juce::MidiBuffer warmupMidi;
+            warmupRecorder.processBlock(warmupBlock, warmupMidi);
+            if (!AIAutoPanTestAccess::standaloneRecordingActive(warmupRecorder))
+                return false;
+            const bool warmupSkipped = AIAutoPanTestAccess::standaloneBuffering(warmupRecorder);
+            warmupRecorder.stopStandaloneRecordWav();
+            juce::WavAudioFormat warmupFormat;
+            std::unique_ptr<juce::AudioFormatReader> warmupReader(
+                warmupFormat.createReaderFor(directory.getChildFile("warmup-recording.wav").createInputStream().release(), true));
+            if (!warmupReader || warmupReader->lengthInSamples != (warmupSkipped ? 0 : 256))
+                return false;
+            std::vector<float> passband(4096), stopband(4096);
+            bool rendered = false;
+            for (int tries = 0; tries < 1000 && !rendered; ++tries)
+            {
+                double cursor = 24000.0;
+                const auto outcome = tones->render(passband.data(), stopband.data(), 4096,
+                                                   96000.0 / 44100.0, false, cursor);
+                if (outcome.readError)
+                    return false;
+                rendered = !outcome.underrun;
+                if (!rendered)
+                    juce::Thread::sleep(5);
+            }
+            if (!rendered)
+                return false;
+            double passEnergy = 0.0, stopEnergy = 0.0;
+            for (size_t i = 0; i < passband.size(); ++i)
+            {
+                passEnergy += passband[i] * passband[i];
+                stopEnergy += stopband[i] * stopband[i];
+            }
+            if (std::abs(std::sqrt(2.0 * passEnergy / passband.size()) - 0.8) > 0.02
+                || std::sqrt(2.0 * stopEnergy / stopband.size()) > 0.003)
+                return false;
+            bool wrapped = false;
+            for (int tries = 0; tries < 1000 && !wrapped; ++tries)
+            {
+                double cursor = 95999.0;
+                const auto outcome = tones->render(left, right, 2, 96000.0 / 44100.0, true, cursor);
+                if (outcome.readError)
+                    return false;
+                wrapped = !outcome.underrun && cursor < 10.0;
+                if (!wrapped)
+                    juce::Thread::sleep(5);
+            }
+            if (!wrapped)
+                return false;
+
+            const auto shortTailFile = directory.getChildFile("loop-short-tail.wav");
+            {
+                juce::WavAudioFormat format;
+                auto stream = shortTailFile.createOutputStream();
+                auto writer = std::unique_ptr<juce::AudioFormatWriter>(stream != nullptr
+                    ? format.createWriterFor(stream.get(), 96000.0, 1, 24, {}, 0) : nullptr);
+                if (!writer)
+                    return false;
+                stream.release();
+                juce::AudioBuffer<float> samples(1, 4 * 32768 + 10);
+                for (int i = 0; i < samples.getNumSamples(); ++i)
+                    samples.setSample(0, i, 0.25f);
+                if (!writer->writeFromAudioSampleBuffer(samples, 0, samples.getNumSamples()))
+                    return false;
+            }
+            auto shortTail = aiautopan::StandaloneStreamingSource::open(shortTailFile);
+            if (!shortTail)
+                return false;
+            bool loopStarted = false;
+            for (int tries = 0; tries < 1000 && !loopStarted; ++tries)
+            {
+                double cursor = 0.0;
+                const auto outcome = shortTail->render(left, right, 1, 96000.0 / 44100.0, true, cursor);
+                if (outcome.readError)
+                    return false;
+                loopStarted = !outcome.underrun
+                    && std::abs(left[0] - 0.25f) < 1e-4f
+                    && std::abs(right[0] - 0.25f) < 1e-4f;
+                if (!loopStarted)
+                    juce::Thread::sleep(5);
+            }
+            if (!loopStarted)
+                return false;
+
+            const auto surroundFile = directory.getChildFile("surround.wav");
+            {
+                juce::WavAudioFormat format;
+                auto stream = surroundFile.createOutputStream();
+                auto writer = std::unique_ptr<juce::AudioFormatWriter>(stream != nullptr
+                    ? format.createWriterFor(stream.get(), 48000.0, 3, 24, {}, 0) : nullptr);
+                if (!writer)
+                    return false;
+                stream.release();
+                juce::AudioBuffer<float> surround(3, 512);
+                surround.clear();
+                if (!writer->writeFromAudioSampleBuffer(surround, 0, 512))
+                    return false;
+            }
+            if (aiautopan::StandaloneStreamingSource::open(surroundFile))
+                return false;
+
             bool truncated = true;
             AIAutoPanAudioProcessor processor;
+            if (!AIAutoPanTestAccess::verifyBatchAllocationFailure(processor)
+                || !AIAutoPanTestAccess::verifyRecordingStartInterruption(processor))
+                return false;
             if (!processor.loadStandaloneAudioFile(file, &truncated) || truncated
                 || processor.startStandaloneRecordWav(file, true) || !file.existsAsFile())
+                return false;
+            if (!AIAutoPanTestAccess::pauseClearsBuffering(processor))
                 return false;
             const auto alias = directory.getChildFile("source-hardlink.wav");
             std::error_code error;
@@ -1832,6 +3417,28 @@ int main(int argc, char* argv[])
 #endif
             if (!error && (processor.startStandaloneRecordWav(alias, true) || !alias.existsAsFile()))
                 return false;
+            processor.prepareToPlay(8000.0, 256);
+            const auto recording = directory.getChildFile("record-8k.wav");
+            if (!processor.startStandaloneRecordWav(recording))
+                return false;
+            juce::AudioBuffer<float> recordedBlock(2, 256);
+            recordedBlock.clear();
+            juce::MidiBuffer midi;
+            processor.processBlock(recordedBlock, midi);
+            processor.stopStandaloneRecordWav();
+            juce::WavAudioFormat recordedFormat;
+            std::unique_ptr<juce::AudioFormatReader> recordedReader(
+                recordedFormat.createReaderFor(recording.createInputStream().release(), true));
+            if (!recordedReader || recordedReader->sampleRate != 8000.0)
+                return false;
+            recordedReader.reset();
+            const auto interrupted = directory.getChildFile("rate-change.wav");
+            if (!processor.startStandaloneRecordWav(interrupted))
+                return false;
+            processor.prepareToPlay(44100.0, 256);
+            if (!AIAutoPanTestAccess::recordingStoppedForRateChange(processor))
+                return false;
+            AIAutoPanTestAccess::tick(processor);
             juce::WavAudioFormat verifyFormat;
             std::unique_ptr<juce::AudioFormatReader> verified(verifyFormat.createReaderFor(file.createInputStream().release(), true));
             return verified != nullptr && verified->lengthInSamples == length;
@@ -2394,6 +4001,19 @@ int main(int argc, char* argv[])
         procs[5]->setStateInformation(stateBlob.getData(), static_cast<int>(stateBlob.getSize()));
         const char corruptXml[] = "NOT_VALID_XML<<<";
         procs[5]->setStateInformation(corruptXml, sizeof(corruptXml));
+        std::array<uint8_t, 256> malformedState {};
+        uint32_t fuzzState = 0x7A31C5E9u;
+        for (int iteration = 0; iteration < 64; ++iteration)
+        {
+            const int length = 1 + ((iteration * 53) % static_cast<int>(malformedState.size()));
+            for (int byte = 0; byte < length; ++byte)
+            {
+                fuzzState = fuzzState * 1664525u + 1013904223u;
+                malformedState[static_cast<size_t>(byte)] = static_cast<uint8_t>(fuzzState >> 24);
+            }
+            procs[5]->setStateInformation(malformedState.data(), length);
+        }
+        procs[5]->setStateInformation(stateBlob.getData(), static_cast<int>(stateBlob.getSize()));
 
         for (size_t i = 0; i < 6; ++i)
             procs[i]->releaseResources();
@@ -2408,6 +4028,89 @@ int main(int argc, char* argv[])
         if (!allAudioFinite || stateBlob.getSize() < 100)
         {
             std::cerr << "FAIL: Full Plugin Stress Test detected NaN/Inf or invalid state!\n";
+            return 1;
+        }
+    }
+
+    {
+        // Learned role corrections only record what the plugin has actually heard, and only for roles it can output.
+        auto proc = std::make_unique<AIAutoPanAudioProcessor>();
+        proc->prepareToPlay(48000.0, 256);
+        proc->recordUserRoleCorrection(2);
+        bool learnedOk = proc->getLearnedRoleCorrectionCount() == 0;
+
+        juce::AudioBuffer<float> audio(2, 256);
+        juce::MidiBuffer midi;
+        for (int block = 0; block < 200; ++block)
+        {
+            for (int i = 0; i < 256; ++i)
+            {
+                const float sample = 0.3f * std::sin(2.0 * juce::MathConstants<double>::pi * 80.0 * (block * 256 + i) / 48000.0);
+                audio.setSample(0, i, sample);
+                audio.setSample(1, i, sample);
+            }
+            proc->processBlock(audio, midi);
+            AIAutoPanTestAccess::tick(*proc);
+        }
+
+        proc->recordUserRoleCorrection(0);   // Auto is not a correction
+        proc->recordUserRoleCorrection(30);  // Roles beyond the classifier's outputs cannot be learned
+        learnedOk = learnedOk && proc->getLearnedRoleCorrectionCount() == 0;
+        proc->recordUserRoleCorrection(2);   // Kick
+        proc->recordUserRoleCorrection(2);   // Repeating the same correction does not pile up
+        const auto beforeReset = proc->snapshotLearnedRoleCorrections();
+        learnedOk = learnedOk && proc->getLearnedRoleCorrectionCount() == 1
+                    && beforeReset != nullptr && beforeReset->size() == 1
+                    && beforeReset->getSamples().front().role == static_cast<int>(aiautopan::InstrumentRole::Kick);
+        proc->resetLearnedRoleCorrections();
+        learnedOk = learnedOk && proc->getLearnedRoleCorrectionCount() == 0 && beforeReset->size() == 1;
+        proc->releaseResources();
+        if (!learnedOk)
+        {
+            std::cerr << "FAIL: learned role corrections were not recorded, bounded or reset correctly.\n";
+            return 1;
+        }
+    }
+
+    {
+        // Only a person's pick may teach the plugin; presets, undo and AutoMix change the same box too.
+        auto pumpMessages = [](int ms) {
+#if defined(_WIN32)
+            const ULONGLONG endTick = GetTickCount64() + static_cast<ULONGLONG>(ms);
+            while (GetTickCount64() < endTick)
+            {
+                MSG msg {};
+                while (PeekMessageA(&msg, nullptr, 0, 0, PM_REMOVE))
+                {
+                    TranslateMessage(&msg);
+                    DispatchMessageA(&msg);
+                }
+                Sleep(5);
+            }
+#else
+            juce::ignoreUnused(ms);
+#endif
+        };
+        UserGestureComboBox box;
+        box.addItemList({ "Auto", "Kick", "Bass" }, 1);
+        int userChanges = 0, automaticChanges = 0;
+        box.onChange = [&] {
+            if (box.consumeUserChange())
+                ++userChanges;
+            else
+                ++automaticChanges;
+        };
+        box.setSelectedItemIndex(1, juce::sendNotificationSync);
+        box.keyPressed(juce::KeyPress(juce::KeyPress::downKey));
+        pumpMessages(100);
+        box.setSelectedItemIndex(0, juce::sendNotificationSync);
+        box.keyPressed(juce::KeyPress(juce::KeyPress::upKey)); // Already at the first item: nothing changes, nothing is learned.
+        pumpMessages(100);
+        box.setSelectedItemIndex(2, juce::sendNotificationSync);
+        if (userChanges != 1 || automaticChanges != 3 || box.consumeUserChange())
+        {
+            std::cerr << "FAIL: role box confused a person's choice with an automatic change (user=" << userChanges
+                      << ", automatic=" << automaticChanges << ").\n";
             return 1;
         }
     }

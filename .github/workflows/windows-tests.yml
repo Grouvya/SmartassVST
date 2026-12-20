@@ -1,0 +1,48 @@
+name: Windows tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  tests:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Configure tests
+        run: cmake -S . -B build-tests -A x64 -DSMARTASS_BUILD_DEMO_TARGET=OFF -DBUILD_TESTING=ON
+      - name: Build test targets only
+        run: cmake --build build-tests --config Release --target AutoMixTelemetryTests AIAutoPanTests RenderScreenshots SmartassBatchCLI InputFuzzTests MixIntelligenceTests GoldenMixTests --parallel 2
+      - name: Run tests
+        run: ctest --test-dir build-tests -C Release --output-on-failure
+
+  hosted-vst3:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Configure hosted VST3 test
+        run: cmake -S . -B build-hosted -A x64 -DSMARTASS_BUILD_DEMO_TARGET=OFF -DBUILD_TESTING=ON -DSMARTASS_ENABLE_HOSTED_VST3_TESTS=ON
+      - name: Build VST3 and host test
+        run: cmake --build build-hosted --config Release --target AIAutoPanVST_VST3 HostedVst3Tests --parallel 2
+      - name: Run hosted VST3 test
+        run: ctest --test-dir build-hosted -C Release -R HostedVst3Tests --output-on-failure
+      - name: Validate VST3 with pluginval
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_Windows.zip -OutFile pluginval.zip
+          Expand-Archive pluginval.zip -DestinationPath pluginval
+          $plugin = Get-ChildItem -Path build-hosted -Recurse -Directory -Filter *.vst3 | Select-Object -First 1
+          if (-not $plugin) { throw "No VST3 bundle found" }
+          ./pluginval/pluginval.exe --strictness-level 5 --validate-in-process --skip-gui-tests --output-dir pluginval-report $plugin.FullName
+      - name: Upload pluginval report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pluginval-report
+          path: pluginval-report
+          if-no-files-found: ignore

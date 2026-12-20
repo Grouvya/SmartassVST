@@ -1602,7 +1602,7 @@ public:
         hallReverb.setParameters(hallP);
     }
 
-    void setTargetPan(float pan, float smoothingMs) noexcept
+    void setTargetPan(float pan, float smoothingMs, bool immediate = false) noexcept
     {
         const double rampSec = std::clamp(static_cast<double>(smoothingMs) * 0.001, 0.015, 2.5);
         if (std::abs(rampSec - lastRampSec) > 0.005)
@@ -1612,7 +1612,11 @@ public:
             panSmoothed.reset(currentSampleRate, rampSec);
             panSmoothed.setCurrentAndTargetValue(cur);
         }
-        panSmoothed.setTargetValue(std::clamp(pan, -1.0f, 1.0f));
+        const float target = std::clamp(pan, -1.0f, 1.0f);
+        if (immediate)
+            panSmoothed.setCurrentAndTargetValue(target);
+        else
+            panSmoothed.setTargetValue(target);
     }
 
     void setBassMono(bool enabled, float cutoffHz) noexcept
@@ -1958,11 +1962,20 @@ public:
         targetSatStyle = std::clamp(satStyle, 0, 2);
     }
 
-    void setWidthAndDepth(float width, float depth) noexcept
+    void setWidthAndDepth(float width, float depth, bool immediate = false) noexcept
     {
-        widthSmoothed.setTargetValue(std::clamp(width, 0.0f, 1.8f));
+        const float clampedWidth = std::clamp(width, 0.0f, 1.8f);
         const float clampedDepth = std::clamp(depth, 0.0f, 1.0f);
-        depthSmoothed.setTargetValue(clampedDepth);
+        if (immediate)
+        {
+            widthSmoothed.setCurrentAndTargetValue(clampedWidth);
+            depthSmoothed.setCurrentAndTargetValue(clampedDepth);
+        }
+        else
+        {
+            widthSmoothed.setTargetValue(clampedWidth);
+            depthSmoothed.setTargetValue(clampedDepth);
+        }
         airShelf.setHighShelf(currentSampleRate, 5500.0f, -4.5f * clampedDepth);
     }
 
@@ -2022,10 +2035,14 @@ public:
         snarePocketTrig = std::clamp(snareEnv * 2.4f, 0.0f, 1.0f) * std::clamp(strength, 0.0f, 1.0f);
     }
 
-    void setAutoGainDb(float gainDb) noexcept
+    void setAutoGainDb(float gainDb, bool immediate = false) noexcept
     {
         const float clamped = std::clamp(gainDb, -10.5f, 10.5f);
-        autoGainSmoothed.setTargetValue(std::pow(10.0f, clamped / 20.0f));
+        const float gain = std::pow(10.0f, clamped / 20.0f);
+        if (immediate)
+            autoGainSmoothed.setCurrentAndTargetValue(gain);
+        else
+            autoGainSmoothed.setTargetValue(gain);
     }
 
     void setMonoCheck(bool enabled) noexcept { monoCheckEnabled = enabled; }
@@ -2034,7 +2051,11 @@ public:
     float getCurrentPan() const noexcept { return lastInstantPan; }
 #if defined(AIAUTOPAN_TEST_ACCESS)
     float testPanTarget() const noexcept { return panSmoothed.getTargetValue(); }
+    float testPanCurrent() const noexcept { return panSmoothed.getCurrentValue(); }
+    float testWidthCurrent() const noexcept { return widthSmoothed.getCurrentValue(); }
+    float testDepthCurrent() const noexcept { return depthSmoothed.getCurrentValue(); }
     float testGainTarget() const noexcept { return autoGainSmoothed.getTargetValue(); }
+    float testGainCurrent() const noexcept { return autoGainSmoothed.getCurrentValue(); }
     float testCompRatio() const noexcept { return aiCompRatio; }
     float testEqBand(size_t index) const noexcept { return smoothedAiEq6Db[index]; }
     float testMasterInputTrim() const noexcept { return autoMasterInputTrimLin; }

@@ -442,7 +442,13 @@ struct ClassificationResult
 {
     InstrumentRole role = InstrumentRole::PluckArp;
     float confidence = 0.0f;
+    float margin = 0.0f; // Winning probability minus the runner-up's; small means the call is a toss-up.
     std::array<float, static_cast<size_t>(InstrumentRole::Count)> probabilities {};
+
+    bool isAmbiguous(float minConfidence = 0.50f, float minMargin = 0.15f) const noexcept
+    {
+        return confidence < minConfidence || margin < minMargin;
+    }
 };
 
 } // namespace aiautopan

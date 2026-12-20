@@ -6,15 +6,465 @@
 #include "AI/OfflineBatchStemRenderer.h"
 #include "AI/ReferenceAnalyzer.h"
 #include "AI/RenderVerification.h"
+#include "AI/CodecAudition.h"
 #include "DSP/AutoPanProcessor.h"
+#include "DSP/CheckedRecordingWriter.h"
 #include "DSP/SpectralAnalyzer.h"
 
 #include <cmath>
 #include <iostream>
 #include <limits>
+#include <thread>
 #include <vector>
 
 using namespace aiautopan;
+
+namespace aiautopan
+{
+struct SpectralAnalyzerTestAccess
+{
+    static void analyzeFrame(SpectralAnalyzer& analyzer) { analyzer.analyzeFrame(); }
+};
+struct OfflineBatchStemRendererTestAccess
+{
+    static MixTrackSnapshot analyze(const juce::AudioBuffer<float>& audio)
+    {
+        auto analyzer = std::make_unique<SpectralAnalyzer>();
+        InstrumentClassifier classifier;
+        return OfflineBatchStemRenderer::analyzeStem(audio, "fixture", 42, false, 48000.0,
+                                                     *analyzer, classifier);
+    }
+    static bool resample(const juce::AudioBuffer<float>& source, juce::AudioBuffer<float>& destination,
+                         double sourceRate, double destinationRate, const std::atomic<bool>* cancel = nullptr)
+    {
+        return OfflineBatchStemRenderer::resampleStem(source, destination, sourceRate, destinationRate, cancel);
+    }
+    static float gain(const SolverOutput& solved, SharedTrackDirective directive, const MixTrackSnapshot& snapshot)
+    {
+        return OfflineBatchStemRenderer::peakLimitedStemGain(solved, directive, snapshot);
+    }
+    static bool destinationLength(int64_t length, double sourceRate, double targetRate, int& destination)
+    {
+        return OfflineBatchStemRenderer::getDestinationLength(length, sourceRate, targetRate, destination);
+    }
+    static void copyMaster(juce::AudioBuffer<float>& destination, const juce::AudioBuffer<float>& block,
+                           int pos, int latency)
+    {
+        OfflineBatchStemRenderer::copyCompensatedMasterBlock(destination, block, pos, latency);
+    }
+    static bool dither(juce::AudioBuffer<float>& audio)
+    {
+        return OfflineBatchStemRenderer::applyTpdfNoiseShapedDither(audio, audio.getNumSamples(), 16);
+    }
+};
+}
+
+static bool verifyOfflineResamplingAndLatency()
+{
+    AutoPanProcessor gainProcessor;
+    gainProcessor.prepare(48000.0, 512);
+    gainProcessor.setAutoGainDb(-6.0f);
+    if (std::abs(gainProcessor.testGainCurrent() - 1.0f) > 1e-6f)
+        return false;
+    gainProcessor.setAutoGainDb(-6.0f, true);
+    const float expectedGain = std::pow(10.0f, -6.0f / 20.0f);
+    if (std::abs(gainProcessor.testGainCurrent() - expectedGain) > 1e-6f
+        || std::abs(gainProcessor.testGainTarget() - expectedGain) > 1e-6f)
+        return false;
+    gainProcessor.setTargetPan(0.7f, 60.0f);
+    gainProcessor.setWidthAndDepth(1.4f, 0.6f);
+    if (std::abs(gainProcessor.testPanCurrent()) > 1e-6f
+        || std::abs(gainProcessor.testWidthCurrent() - 1.0f) > 1e-6f
+        || std::abs(gainProcessor.testDepthCurrent()) > 1e-6f)
+        return false;
+    gainProcessor.setTargetPan(0.7f, 60.0f, true);
+    gainProcessor.setWidthAndDepth(1.4f, 0.6f, true);
+    if (std::abs(gainProcessor.testPanCurrent() - 0.7f) > 1e-6f
+        || std::abs(gainProcessor.testWidthCurrent() - 1.4f) > 1e-6f
+        || std::abs(gainProcessor.testDepthCurrent() - 0.6f) > 1e-6f)
+        return false;
+    juce::AudioBuffer<float> dithered(2, 128);
+    dithered.clear();
+    if (!OfflineBatchStemRendererTestAccess::dither(dithered)
+        || dithered.getMagnitude(0, 0, 128) == 0.0f
+        || dithered.getMagnitude(1, 0, 128) == 0.0f)
+        return false;
+
+    int longDestination = 0;
+    if (!OfflineBatchStemRendererTestAccess::destinationLength(48000LL * 601, 48000.0, 48000.0, longDestination)
+        || longDestination != 48000 * 601
+        || OfflineBatchStemRendererTestAccess::destinationLength(std::numeric_limits<int>::max(),
+                                                                 48000.0, 48000.0, longDestination))
+        return false;
+    constexpr int outputLength = 4410;
+    juce::AudioBuffer<float> source(2, 38400);
+    juce::AudioBuffer<float> output(2, outputLength);
+    for (const int sourceRate : { 96000, 384000 })
+    {
+        source.setSize(2, sourceRate / 10);
+        for (const double frequency : { 1000.0, 23000.0, 30000.0 })
+        {
+            for (int i = 0; i < source.getNumSamples(); ++i)
+            {
+                const float sample = static_cast<float>(std::sin(2.0 * juce::MathConstants<double>::pi
+                                                                 * frequency * i / sourceRate));
+                source.setSample(0, i, sample);
+                source.setSample(1, i, sample);
+            }
+            if (!OfflineBatchStemRendererTestAccess::resample(source, output, sourceRate, 44100.0))
+                return false;
+            double energy = 0.0;
+            for (int i = 300; i < outputLength - 300; ++i)
+                energy += output.getSample(0, i) * output.getSample(0, i);
+            const double amplitude = std::sqrt(2.0 * energy / (outputLength - 600));
+            if ((frequency == 1000.0 && std::abs(amplitude - 1.0) > 0.02)
+                || (frequency > 22050.0 && amplitude > 0.002))
+            {
+                std::cerr << "FAIL: offline resampler passband or alias suppression: " << amplitude << "\n";
+                return false;
+            }
+        }
+    }
+    std::atomic<bool> cancelled { true };
+    if (OfflineBatchStemRendererTestAccess::resample(source, output, 96000.0, 44100.0, &cancelled))
+        return false;
+
+    SolverOutput solved;
+    solved.recommendedGainDb = 1.0f;
+    solved.vocalRiderTrimDb = 3.5f;
+    solved.aiCompMakeupDb = 1.0f;
+    SharedTrackDirective directive;
+    directive.assignedEq6Db[0] = 2.0f;
+    MixTrackSnapshot snapshot;
+    snapshot.maxTruePeakDbTp = -6.0f;
+    if (std::abs(OfflineBatchStemRendererTestAccess::gain(solved, directive, snapshot) - 2.0f) > 0.001f)
+        return false;
+    snapshot.maxTruePeakDbTp = -20.0f;
+    if (std::abs(OfflineBatchStemRendererTestAccess::gain(solved, directive, snapshot) - 4.5f) > 0.001f)
+        return false;
+
+    constexpr int length = 1203;
+    constexpr int blockSize = 512;
+    for (const int latency : { 0, 700, 1600 })
+    {
+        juce::AudioBuffer<float> compensated(2, length);
+        compensated.clear();
+        juce::AudioBuffer<float> block(2, blockSize);
+        for (int pos = 0; pos < length + latency; pos += blockSize)
+        {
+            block.clear();
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const int inputPos = pos + i - latency;
+                if (inputPos == 0 || inputPos == length - 1)
+                    block.setSample(0, i, 1.0f);
+            }
+            OfflineBatchStemRendererTestAccess::copyMaster(compensated, block, pos, latency);
+        }
+        if (compensated.getSample(0, 0) != 1.0f
+            || compensated.getSample(0, length - 1) != 1.0f
+            || compensated.getMagnitude(0, 1, length - 2) != 0.0f)
+            return false;
+    }
+    return true;
+}
+
+static bool verifyRecordingWriterFailures()
+{
+    class FailingWriter final : public juce::AudioFormatWriter
+    {
+    public:
+        FailingWriter() : juce::AudioFormatWriter(nullptr, "test", 48000.0, 2, 24) {}
+        bool write(const int**, int) override { return false; }
+        bool flush() override { return false; }
+    };
+
+    std::atomic<bool> failed { false };
+    juce::TimeSliceThread thread("recording failure test");
+    if (!thread.startThread())
+        return false;
+    bool queued = false;
+    {
+        juce::AudioFormatWriter::ThreadedWriter writer(
+            new CheckedRecordingWriter(std::make_unique<FailingWriter>(), failed), thread, 1024);
+        float samples[128] {};
+        const float* channels[] = { samples, samples };
+        queued = writer.write(channels, 128);
+        for (int i = 0; i < 200 && !failed.load(std::memory_order_acquire); ++i)
+            juce::Thread::sleep(5);
+    }
+    thread.stopThread(-1);
+    if (!queued || !failed.load(std::memory_order_acquire))
+        return false;
+
+    failed.store(false, std::memory_order_relaxed);
+    CheckedRecordingWriter flushWriter(std::make_unique<FailingWriter>(), failed);
+    if (flushWriter.flush() || !failed.load(std::memory_order_acquire))
+        return false;
+
+    failed.store(false, std::memory_order_relaxed);
+    const auto file = juce::File::getSpecialLocation(juce::File::tempDirectory)
+        .getNonexistentChildFile("smartass_checked_recording_", ".wav", false);
+    {
+        CheckedRecordingOutputStream stream(file, failed);
+        const char byte = 0;
+        if (!stream.openedOk() || !stream.write(&byte, 1) || !stream.setPosition(0))
+            return false;
+        stream.flush();
+    }
+    const bool success = !failed.load(std::memory_order_acquire);
+    file.deleteFile();
+    if (!success)
+        return false;
+
+    const auto missingParent = file.getChildFile("missing.wav");
+    CheckedRecordingOutputStream invalid(missingParent, failed);
+    const char byte = 0;
+    return !invalid.openedOk() && !invalid.write(&byte, 1) && failed.load(std::memory_order_acquire);
+}
+
+static bool verifySnapshotConcurrency()
+{
+    struct Value { std::array<uint64_t, 64> words {}; };
+    AnalyzerSnapshot<Value> snapshot;
+    std::atomic<bool> done { false };
+    std::atomic<bool> corrupt { false };
+    std::vector<std::thread> readers;
+    for (int i = 0; i < 4; ++i)
+        readers.emplace_back([&] {
+            while (!done.load(std::memory_order_acquire))
+            {
+                const auto value = snapshot.read();
+                for (auto word : value.words)
+                    if (word != value.words[0])
+                        corrupt.store(true, std::memory_order_relaxed);
+            }
+        });
+    for (uint64_t i = 1; i <= 200000; ++i)
+    {
+        Value value;
+        value.words.fill(i);
+        snapshot.publish(value);
+    }
+    done.store(true, std::memory_order_release);
+    for (auto& thread : readers)
+        thread.join();
+    if (corrupt.load())
+        std::cerr << "FAIL: analyzer snapshot was torn during concurrent publication\n";
+    return !corrupt.load();
+}
+
+static bool verifyOfflineRegression()
+{
+    juce::AudioBuffer<float> quiet(2, 96017);
+    quiet.clear();
+    for (int i = 0; i < 48000; ++i)
+    {
+        const float sample = 0.0025f * std::sin(2.0 * juce::MathConstants<double>::pi * 1000.0 * i / 48000.0);
+        quiet.setSample(0, i, sample);
+        quiet.setSample(1, i, sample);
+    }
+    quiet.setSample(0, quiet.getNumSamples() - 1, 0.8f);
+    quiet.setSample(1, quiet.getNumSamples() - 1, 0.8f);
+    const auto snapshot = OfflineBatchStemRendererTestAccess::analyze(quiet);
+    SharedTrackDirective directive;
+    directive.assignedGainDb = 10.0f;
+    limitAutoMixGainForPeak(directive, snapshot);
+    if (!snapshot.isActive || snapshot.rmsDb < -65.0f || snapshot.rmsDb > -50.0f
+        || snapshot.maxTruePeakDbTp < -3.0f || directive.assignedGainDb > 2.0f)
+    {
+        std::cerr << "FAIL: quiet offline stem activity or last-sample peak was lost: "
+                  << snapshot.rmsDb << " dB, " << snapshot.maxTruePeakDbTp << " dBTP\n";
+        return false;
+    }
+
+    const auto root = juce::File::getSpecialLocation(juce::File::tempDirectory)
+        .getNonexistentChildFile("smartass_offline_regression_", {}, false);
+    if (root.createDirectory().failed())
+        return false;
+    const auto input = root.getChildFile("input.wav");
+    const auto output = root.getChildFile("master.wav");
+    juce::WavAudioFormat format;
+    auto stream = input.createOutputStream();
+    std::unique_ptr<juce::AudioFormatWriter> writer(stream != nullptr
+        ? format.createWriterFor(stream.get(), 48000.0, 2, 24, {}, 0) : nullptr);
+    if (writer == nullptr)
+        return false;
+    stream.release();
+    const bool inputWritten = writer->writeFromAudioSampleBuffer(quiet, 0, quiet.getNumSamples());
+    writer.reset();
+    BatchRenderOptions options;
+    options.format = BatchOutputFormat::Wav16;
+    const auto result = OfflineBatchStemRenderer::renderStemsBatch({ input }, output, options);
+    const auto measurement = RenderVerificationAnalyzer::analyzeFile(output, -14.0f, true, -1.0f);
+    bool ok = inputWritten && result.success && measurement.valid
+        && std::abs(result.masterIntegratedLufs - measurement.integratedLufs) < 0.001f
+        && std::abs(result.masterLoudnessRangeLu - measurement.loudnessRangeLu) < 0.001f
+        && std::abs(result.masterMaxTruePeakDbTp - measurement.maxTruePeakDbTp) < 0.001f;
+    for (const auto formatChoice : { BatchOutputFormat::Flac24, BatchOutputFormat::Wav32Float })
+    {
+        options.format = formatChoice;
+        const auto formatOutput = root.getChildFile(formatChoice == BatchOutputFormat::Flac24
+                                                    ? "master.flac" : "master-float.wav");
+        const auto rendered = OfflineBatchStemRenderer::renderStemsBatch({ input }, formatOutput, options);
+        const auto measured = RenderVerificationAnalyzer::analyzeFile(formatOutput, -14.0f, true, -1.0f);
+        ok = rendered.success && measured.valid
+            && std::abs(rendered.masterMaxTruePeakDbTp - measured.maxTruePeakDbTp) < 0.001f
+            && std::abs(rendered.masterIntegratedLufs - measured.integratedLufs) < 0.001f && ok;
+        formatOutput.deleteFile();
+    }
+
+    const auto obstacle = root.getChildFile("bad_AI_Stems");
+    ok = obstacle.replaceWithText("not a directory") && ok;
+    options.exportIndividualStems = true;
+    const auto badStems = OfflineBatchStemRenderer::renderStemsBatch(
+        { input }, root.getChildFile("bad.wav"), options);
+    ok = !badStems.success && badStems.summaryReport.find("directory") != std::string::npos && ok;
+    const auto blocked = root.getChildFile("blocked.wav");
+    ok = blocked.createDirectory().wasOk() && ok;
+    const auto marker = blocked.getChildFile("keep.txt");
+    ok = marker.replaceWithText("keep") && ok;
+    options.exportIndividualStems = false;
+    const auto badMaster = OfflineBatchStemRenderer::renderStemsBatch({ input }, blocked, options);
+    ok = !badMaster.success && !badMaster.summaryReport.empty() && marker.existsAsFile() && ok;
+    const auto inputSize = input.getSize();
+    const auto overwriteInput = OfflineBatchStemRenderer::renderStemsBatch({ input }, input, options);
+    ok = !overwriteInput.success && input.getSize() == inputSize
+        && overwriteInput.summaryReport.find("overwrite") != std::string::npos && ok;
+    const auto alias = root.getChildFile("input-hardlink.wav");
+    std::error_code linkError;
+#if JUCE_WINDOWS
+    std::filesystem::create_hard_link(std::filesystem::path(input.getFullPathName().toWideCharPointer()),
+                                      std::filesystem::path(alias.getFullPathName().toWideCharPointer()), linkError);
+#else
+    std::filesystem::create_hard_link(std::filesystem::path(input.getFullPathName().toRawUTF8()),
+                                      std::filesystem::path(alias.getFullPathName().toRawUTF8()), linkError);
+#endif
+    if (!linkError)
+    {
+        const auto rejectedAlias = OfflineBatchStemRenderer::renderStemsBatch({ input }, alias, options);
+        ok = !rejectedAlias.success && input.getSize() == inputSize && alias.existsAsFile() && ok;
+        alias.deleteFile();
+    }
+    const auto guardedDirectory = root.getChildFile("guarded_AI_Stems");
+    const auto guardedStem = guardedDirectory.getChildFile("input_AI_Mixed.wav");
+    ok = guardedDirectory.createDirectory().wasOk() && ok;
+    linkError.clear();
+#if JUCE_WINDOWS
+    std::filesystem::create_hard_link(std::filesystem::path(input.getFullPathName().toWideCharPointer()),
+                                      std::filesystem::path(guardedStem.getFullPathName().toWideCharPointer()), linkError);
+#else
+    std::filesystem::create_hard_link(std::filesystem::path(input.getFullPathName().toRawUTF8()),
+                                      std::filesystem::path(guardedStem.getFullPathName().toRawUTF8()), linkError);
+#endif
+    if (!linkError)
+    {
+        options.exportIndividualStems = true;
+        const auto rejectedStemAlias = OfflineBatchStemRenderer::renderStemsBatch(
+            { input }, root.getChildFile("guarded.wav"), options);
+        ok = !rejectedStemAlias.success && input.getSize() == inputSize && guardedStem.existsAsFile() && ok;
+        guardedStem.deleteFile();
+        options.exportIndividualStems = false;
+    }
+    guardedDirectory.deleteFile();
+
+    const auto aliasDirectory = root.getChildFile("aliasmaster_AI_Stems");
+    const auto aliasMaster = root.getChildFile("aliasmaster.wav");
+    const auto aliasStem = aliasDirectory.getChildFile("input_AI_Mixed.wav");
+    ok = aliasDirectory.createDirectory().wasOk() && aliasMaster.replaceWithText("preserve") && ok;
+    linkError.clear();
+#if JUCE_WINDOWS
+    std::filesystem::create_hard_link(std::filesystem::path(aliasMaster.getFullPathName().toWideCharPointer()),
+                                      std::filesystem::path(aliasStem.getFullPathName().toWideCharPointer()), linkError);
+#else
+    std::filesystem::create_hard_link(std::filesystem::path(aliasMaster.getFullPathName().toRawUTF8()),
+                                      std::filesystem::path(aliasStem.getFullPathName().toRawUTF8()), linkError);
+#endif
+    if (!linkError)
+    {
+        options.exportIndividualStems = true;
+        const auto rejectedCollision = OfflineBatchStemRenderer::renderStemsBatch({ input }, aliasMaster, options);
+        ok = !rejectedCollision.success && aliasMaster.loadFileAsString() == "preserve"
+            && aliasStem.loadFileAsString() == "preserve" && ok;
+        aliasStem.deleteFile();
+        options.exportIndividualStems = false;
+    }
+    aliasMaster.deleteFile();
+    aliasDirectory.deleteFile();
+
+    const auto junction = root.getChildFile("input_AI_Mixed_AI_Stems");
+    const auto aliasedMaster = root.getChildFile("input_AI_Mixed.wav");
+    linkError.clear();
+#if JUCE_WINDOWS
+    const auto rootPath = std::filesystem::path(root.getFullPathName().toWideCharPointer());
+    const auto junctionPath = std::filesystem::path(junction.getFullPathName().toWideCharPointer());
+#else
+    const auto rootPath = std::filesystem::path(root.getFullPathName().toRawUTF8());
+    const auto junctionPath = std::filesystem::path(junction.getFullPathName().toRawUTF8());
+#endif
+    std::filesystem::create_directory_symlink(rootPath, junctionPath, linkError);
+    if (!linkError)
+    {
+        options.exportIndividualStems = true;
+        const auto rejectedCollision = OfflineBatchStemRenderer::renderStemsBatch({ input }, aliasedMaster, options);
+        ok = !rejectedCollision.success && !aliasedMaster.exists()
+            && rejectedCollision.summaryReport.find("same file") != std::string::npos
+            && input.getSize() == inputSize && ok;
+        std::error_code removeError;
+        const bool removed = std::filesystem::remove(junctionPath, removeError);
+        ok = removed && !removeError && ok;
+        options.exportIndividualStems = false;
+    }
+
+    const auto peakFile = root.getChildFile("peak-tail.wav");
+    auto peakStream = peakFile.createOutputStream();
+    std::unique_ptr<juce::AudioFormatWriter> peakWriter(peakStream != nullptr
+        ? format.createWriterFor(peakStream.get(), 48000.0, 2, 32, {}, 0) : nullptr);
+    if (peakWriter != nullptr)
+    {
+        peakStream.release();
+        juce::AudioBuffer<float> tail(2, 512);
+        tail.clear();
+        tail.setSample(0, 510, 0.8f);
+        tail.setSample(0, 511, 0.8f);
+        ok = peakWriter->writeFromAudioSampleBuffer(tail, 0, 512) && ok;
+        peakWriter.reset();
+        const auto measuredTail = RenderVerificationAnalyzer::analyzeFile(peakFile, -14.0f, true, -1.0f);
+        ok = measuredTail.valid && measuredTail.sampleCount == 512
+            && measuredTail.maxTruePeakDbTp > measuredTail.maxSamplePeakDbfs + 0.6f && ok;
+    }
+    else
+        ok = false;
+    peakFile.deleteFile();
+    const auto multichannel = root.getChildFile("surround.wav");
+    auto multichannelStream = multichannel.createOutputStream();
+    std::unique_ptr<juce::AudioFormatWriter> multichannelWriter(multichannelStream != nullptr
+        ? format.createWriterFor(multichannelStream.get(), 48000.0, 3, 24, {}, 0) : nullptr);
+    if (multichannelWriter != nullptr)
+    {
+        multichannelStream.release();
+        juce::AudioBuffer<float> surround(3, 512);
+        surround.clear();
+        ok = multichannelWriter->writeFromAudioSampleBuffer(surround, 0, 512) && ok;
+        multichannelWriter.reset();
+        const auto masterSize = output.getSize();
+        const auto rejected = OfflineBatchStemRenderer::renderStemsBatch({ multichannel }, output, options);
+        ok = !rejected.success && rejected.summaryReport.find("mono or stereo") != std::string::npos
+            && output.getSize() == masterSize && ok;
+    }
+    else
+        ok = false;
+    multichannel.deleteFile();
+    marker.deleteFile();
+    blocked.deleteFile();
+    obstacle.deleteFile();
+    input.deleteFile();
+    output.deleteFile();
+    root.deleteFile();
+    if (!ok)
+        std::cerr << "FAIL: offline output verification or writer error reporting\n";
+    return ok;
+}
 
 namespace
 {
@@ -63,8 +513,87 @@ MixTrackSnapshot makeTrack(uint64_t id,
 }
 } // namespace
 
-int main()
+static bool verifyAnalysisMeter()
 {
+    constexpr int sampleRate = 10000;
+    constexpr int blockSize = 400;
+    SpectralAnalyzer meter;
+    meter.reset(sampleRate);
+    std::array<float, blockSize> samples {};
+    int64_t sampleIndex = 0;
+    const auto feed = [&](int blocks, float amplitude) {
+        for (int b = 0; b < blocks; ++b)
+        {
+            for (auto& sample : samples)
+            {
+                sample = amplitude * std::sin(2.0 * 3.141592653589793 * 1000.0
+                                              * static_cast<double>(sampleIndex++) / sampleRate);
+            }
+            meter.pushBlock(samples.data(), samples.data(), blockSize);
+        }
+    };
+
+    feed(750, 0.4f);
+    feed(2750, 0.1f);
+    const float longLoudness = meter.getLatestFeatures().integratedLufs;
+    meter.resetIntegratedAndTruePeak();
+    feed(100, 0.1f);
+    const float quietLoudness = meter.getLatestFeatures().integratedLufs;
+    if (!(longLoudness > quietLoudness + 5.5f && longLoudness < quietLoudness + 7.0f))
+    {
+        std::cerr << "FAIL: integrated loudness must retain earlier qualifying blocks and reset cleanly\n";
+        return false;
+    }
+
+    meter.reset(sampleRate);
+    feed(100, 0.002f);
+    if (!meter.getLatestFeatures().isActive)
+    {
+        std::cerr << "FAIL: quiet -57 dBFS audio must be detected as active\n";
+        return false;
+    }
+
+    feed(50, 0.8f);
+    meter.startAnalysisPeakCapture(10);
+    feed(50, 0.01f);
+    uint32_t epoch = 0;
+    const float analysisPeak = meter.getAnalysisPeakDb(epoch);
+    if (epoch != 10 || analysisPeak > -35.0f || meter.getLatestFeatures().maxTruePeakDbTp < -5.0f)
+    {
+        std::cerr << "FAIL: analysis peaks must be independent of earlier held meter peaks\n";
+        return false;
+    }
+    meter.startAnalysisPeakCapture(11);
+    feed(50, 0.002f);
+    const float nextPeak = meter.getAnalysisPeakDb(epoch);
+    if (epoch != 11 || nextPeak >= analysisPeak - 10.0f)
+    {
+        std::cerr << "FAIL: a new analysis must reset its peak capture\n";
+        return false;
+    }
+
+    feed(100, 0.4f);
+    meter.resetIntegratedAndTruePeak();
+    SpectralAnalyzerTestAccess::analyzeFrame(meter);
+    feed(100, 0.1f);
+    const float resetLoudness = meter.getLatestFeatures().integratedLufs;
+    if (std::abs(resetLoudness - quietLoudness) > 0.2f)
+    {
+        std::cerr << "FAIL: a reset requested during an audio block must clear the full loudness history\n";
+        return false;
+    }
+    return true;
+}
+
+int main(int argc, char* argv[])
+{
+    if (argc > 1 && std::string(argv[1]) == "--verify-offline-regression")
+        return verifySnapshotConcurrency() && verifyOfflineResamplingAndLatency()
+            && verifyRecordingWriterFailures() && verifyOfflineRegression() ? 0 : 1;
+    if (!verifyAnalysisMeter())
+        return 1;
+    if (argc > 1 && std::string(argv[1]) == "--verify-analysis-meter")
+        return 0;
     std::vector<MixTrackSnapshot> dropMix = {
         makeTrack(1, "Club Kick",
                   { 0.45f, 0.35f, 0.09f, 0.04f, 0.03f, 0.02f, 0.01f, 0.01f },
@@ -4137,6 +4666,7 @@ int main()
             }
         }
 
+        const auto verifiedMaster = RenderVerificationAnalyzer::analyzeFile(outMaster, -14.0f, true, -1.0f);
         kickFile.deleteFile();
         leadFile.deleteFile();
         outMaster.deleteFile();
@@ -4146,7 +4676,8 @@ int main()
                           && (outBits == 24)
                           && (outSamples >= 88000)
                           && (outRms > 0.04f)
-                          && (res.masterMaxTruePeakDbTp <= -0.4f);
+                          && verifiedMaster.valid
+                          && std::abs(res.masterMaxTruePeakDbTp - verifiedMaster.maxTruePeakDbTp) < 0.001f;
 
         std::cout << "v44.0 OfflineBatchStemRenderer -> Stems=" << res.renderedStemCount
                   << " | Bits=" << outBits
@@ -4343,8 +4874,7 @@ int main()
                              && (res.exportedStemFilesCount == 2)
                              && (stemOutFiles == 2)
                              && (prog.load() > 0.99f)
-                             && (res.masterIntegratedLufs > -16.5f)
-                             && (res.masterIntegratedLufs < -11.5f);
+                             && (std::abs(res.masterIntegratedLufs + 14.0f) < 0.2f);
 
         std::cout << "v45.0 Closed-Loop LUFS + 16-Bit TPDF + Stems Export -> Bits=" << bits
                   << " | ExportedStems=" << stemOutFiles
@@ -7470,6 +8000,7 @@ int main()
             && nonFinite.clippedSampleCount == 0
             && std::isfinite(nonFinite.integratedLufs)
             && nonFinite.integratedLufs > -40.0f
+            && !nonFinite.spectralBalanceAvailable && !nonFinite.lowBandMonoFoldAvailable
             && summary.contains("non-finite")
             && nonFinite.createMarkdownReport().contains("Non-finite samples excluded:** 4");
         if (!nonFiniteOk)
@@ -7483,6 +8014,58 @@ int main()
                   << " | LUFS-I=" << nonFinite.integratedLufs << "\n";
     }
 
+    // Test: codec audition encodes and decodes a bounded, aligned preview without changing the source.
+    {
+        const auto file = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                              .getChildFile("smartass_codec_audition_test.wav");
+        file.deleteFile();
+        {
+            juce::WavAudioFormat wav;
+            auto stream = std::unique_ptr<juce::FileOutputStream>(file.createOutputStream());
+            if (!stream)
+                return 1;
+            auto writer = std::unique_ptr<juce::AudioFormatWriter>(
+                wav.createWriterFor(stream.get(), 48000, 2, 32, {}, 0));
+            if (!writer)
+                return 1;
+            stream.release();
+            juce::AudioBuffer<float> audio(2, 48000 * 2);
+            for (int i = 0; i < audio.getNumSamples(); ++i)
+            {
+                const float t = static_cast<float>(i) / 48000.0f;
+                audio.setSample(0, i, 0.1f * std::sin(2.0f * juce::MathConstants<float>::pi * 997.0f * t));
+                audio.setSample(1, i, 0.08f * std::sin(2.0f * juce::MathConstants<float>::pi * 2003.0f * t));
+            }
+            if (!writer->writeFromAudioSampleBuffer(audio, 0, audio.getNumSamples()))
+                return 1;
+        }
+        std::atomic<bool> cancel { true };
+        const auto cancelled = prepareCodecAudition(file, &cancel);
+        const auto audition = prepareCodecAudition(file);
+        file.deleteFile();
+        if (!cancelled.cancelled || cancelled.data || !audition.data || audition.data->truncated
+            || audition.data->sampleRate != 48000.0 || audition.data->original.getNumSamples() != 96000
+            || audition.data->encoded.getNumSamples() != 96000)
+        {
+            std::cerr << "FAIL: Codec audition preparation failed: " << audition.error << "\n";
+            return 1;
+        }
+        double squaredError = 0.0, sourceEnergy = 0.0;
+        for (int channel = 0; channel < 2; ++channel)
+            for (int i = 0; i < 96000; ++i)
+            {
+                const double original = audition.data->original.getSample(channel, i);
+                const double encoded = audition.data->encoded.getSample(channel, i);
+                squaredError += (original - encoded) * (original - encoded);
+                sourceEnergy += original * original;
+            }
+        if (squaredError <= 0.0 || squaredError / sourceEnergy > 0.05)
+        {
+            std::cerr << "FAIL: Codec audition is silent, unaligned, or unexpectedly different.\n";
+            return 1;
+        }
+    }
+
     // Test: render verification measures mono fold-down, stereo correlation, DC offset, and comparison deltas.
     {
         const auto tempDir = juce::File::getSpecialLocation(juce::File::tempDirectory);
@@ -7490,29 +8073,45 @@ int main()
         const auto quietFile = tempDir.getChildFile("smartass_render_verify_quieter.wav");
         const auto antiPhaseFile = tempDir.getChildFile("smartass_render_verify_antiphase.wav");
         const auto dcFile = tempDir.getChildFile("smartass_render_verify_dc_offset.wav");
-        const std::array<juce::File, 4> files = { stereoFile, quietFile, antiPhaseFile, dcFile };
+        const auto silentFile = tempDir.getChildFile("smartass_render_verify_stereo_silence.wav");
+        const auto bassFile = tempDir.getChildFile("smartass_render_verify_bass.wav");
+        const auto upperMidFile = tempDir.getChildFile("smartass_render_verify_upper_mid.wav");
+        const auto cancelledBassFile = tempDir.getChildFile("smartass_render_verify_cancelled_bass.wav");
+        const auto monoBassFile = tempDir.getChildFile("smartass_render_verify_mono_bass.wav");
+        const auto oneSidedBassFile = tempDir.getChildFile("smartass_render_verify_one_sided_bass.wav");
+        const auto cancelledUpperMidFile = tempDir.getChildFile("smartass_render_verify_cancelled_upper_mid.wav");
+        const std::array<juce::File, 11> files = { stereoFile, quietFile, antiPhaseFile, dcFile, silentFile, bassFile, upperMidFile, cancelledBassFile, monoBassFile, oneSidedBassFile, cancelledUpperMidFile };
         for (const auto& file : files)
             file.deleteFile();
 
-        const auto writeFixture = [](const juce::File& file, bool antiPhase, float dcOffset, float amplitude = 0.1f) {
+        const auto writeFixture = [](const juce::File& file, bool antiPhase, float dcOffset,
+                                     float amplitude = 0.1f, float frequency = 1000.0f,
+                                     float oppositeBassAmplitude = 0.0f, int channels = 2,
+                                     float rightScale = 1.0f, int sampleRate = 48000,
+                                     float correlatedBassAmplitude = 0.0f) {
             juce::WavAudioFormat wavFormat;
             std::unique_ptr<juce::FileOutputStream> stream(file.createOutputStream());
             if (stream == nullptr)
                 return false;
             std::unique_ptr<juce::AudioFormatWriter> writer(
-                wavFormat.createWriterFor(stream.get(), 48000, 2, 32, {}, 0));
+                wavFormat.createWriterFor(stream.get(), sampleRate, static_cast<unsigned int>(channels), 32, {}, 0));
             if (writer == nullptr)
                 return false;
             stream.release();
 
-            constexpr int samples = 48000 * 4;
-            juce::AudioBuffer<float> source(2, samples);
+            const int samples = sampleRate * 4;
+            juce::AudioBuffer<float> source(channels, samples);
             for (int i = 0; i < samples; ++i)
             {
                 const float tone = amplitude * std::sin(
-                    2.0f * 3.14159265358979323846f * 1000.0f * static_cast<float>(i) / 48000.0f);
-                source.setSample(0, i, tone + dcOffset);
-                source.setSample(1, i, (antiPhase ? -tone : tone) + dcOffset);
+                    2.0f * 3.14159265358979323846f * frequency * static_cast<float>(i) / static_cast<float>(sampleRate));
+                const float oppositeBass = oppositeBassAmplitude * std::sin(
+                    2.0f * 3.14159265358979323846f * 93.75f * static_cast<float>(i) / static_cast<float>(sampleRate));
+                const float correlatedBass = correlatedBassAmplitude * std::sin(
+                    2.0f * 3.14159265358979323846f * 93.75f * static_cast<float>(i) / static_cast<float>(sampleRate));
+                source.setSample(0, i, tone + oppositeBass + correlatedBass + dcOffset);
+                if (channels > 1)
+                    source.setSample(1, i, rightScale * ((antiPhase ? -tone : tone) - oppositeBass + correlatedBass + dcOffset));
             }
             return writer->writeFromAudioSampleBuffer(source, 0, samples);
         };
@@ -7520,7 +8119,14 @@ int main()
         if (!writeFixture(stereoFile, false, 0.0f)
             || !writeFixture(quietFile, false, 0.0f, 0.05f)
             || !writeFixture(antiPhaseFile, true, 0.0f)
-            || !writeFixture(dcFile, false, 0.02f))
+            || !writeFixture(dcFile, false, 0.02f)
+            || !writeFixture(silentFile, false, 0.0f, 0.0f)
+            || !writeFixture(bassFile, false, 0.0f, 0.1f, 93.75f)
+            || !writeFixture(upperMidFile, false, 0.0f, 0.1f, 3000.0f)
+            || !writeFixture(cancelledBassFile, false, 0.0f, 0.1f, 1000.0f, 0.02f)
+            || !writeFixture(cancelledUpperMidFile, true, 0.0f, 0.02f, 3000.0f, 0.0f, 2, 1.0f, 48000, 0.1f)
+            || !writeFixture(monoBassFile, false, 0.0f, 0.1f, 93.75f, 0.0f, 1)
+            || !writeFixture(oneSidedBassFile, false, 0.0f, 0.1f, 93.75f, 0.0f, 2, 0.0f, 96000))
         {
             std::cerr << "FAIL: Could not create stereo metric test files.\n";
             return 1;
@@ -7530,6 +8136,15 @@ int main()
         const auto quiet = RenderVerificationAnalyzer::analyzeFile(quietFile, -14.0f, false, -1.0f);
         const auto antiPhase = RenderVerificationAnalyzer::analyzeFile(antiPhaseFile, -14.0f, false, -1.0f);
         const auto dcOffset = RenderVerificationAnalyzer::analyzeFile(dcFile, -14.0f, false, -1.0f);
+        const auto silence = RenderVerificationAnalyzer::analyzeFile(silentFile, -14.0f, false, -1.0f);
+        const auto bass = RenderVerificationAnalyzer::analyzeFile(bassFile, -14.0f, false, -1.0f);
+        const auto upperMid = RenderVerificationAnalyzer::analyzeFile(upperMidFile, -14.0f, false, -1.0f);
+        const auto cancelledBass = RenderVerificationAnalyzer::analyzeFile(cancelledBassFile, -14.0f, false, -1.0f);
+        const auto monoBass = RenderVerificationAnalyzer::analyzeFile(monoBassFile, -14.0f, false, -1.0f);
+        const auto oneSidedBass = RenderVerificationAnalyzer::analyzeFile(oneSidedBassFile, -14.0f, false, -1.0f);
+        const auto cancelledUpperMid = RenderVerificationAnalyzer::analyzeFile(cancelledUpperMidFile, -14.0f, false, -1.0f);
+        const RenderAnalysisRange shortRange { 0.0, 0.04 };
+        const auto shortBass = RenderVerificationAnalyzer::analyzeFile(bassFile, -14.0f, false, -1.0f, nullptr, &shortRange);
         for (const auto& file : files)
             file.deleteFile();
 
@@ -7540,9 +8155,61 @@ int main()
         const float levelMatchedPeakDbTp = RenderVerificationAnalyzer::getLevelMatchedAfterPeakDbTp(stereo, quiet);
         auto mismatched = antiPhase;
         mismatched.sampleRate = 44100.0;
-        const bool monoMetricsOk = stereo.valid && quiet.valid && antiPhase.valid && dcOffset.valid
+        auto differentChecks = silence;
+        differentChecks.hasPeakCeiling = true;
+        auto weakBass = bass;
+        weakBass.lowBandShareDb = -55.0f;
+        auto weakBassReference = bass;
+        weakBassReference.lowBandShareDb = -65.0f;
+        auto differentRateBass = bass;
+        differentRateBass.sampleRate = 44100.0;
+        const auto unavailableComparison = RenderVerificationAnalyzer::createComparisonSummary(stereo, silence);
+        const bool monoMetricsOk = stereo.valid && quiet.valid && antiPhase.valid && dcOffset.valid && silence.valid
+            && stereo.stereoCorrelationAvailable && stereo.monoFoldAvailable
             && stereo.stereoCorrelation > 0.99f && stereo.monoFoldLossDb > -0.05f
+            && antiPhase.stereoCorrelationAvailable && antiPhase.monoFoldAvailable
             && antiPhase.stereoCorrelation < -0.99f && antiPhase.monoFoldLossDb < -80.0f
+            && !silence.stereoCorrelationAvailable && !silence.monoFoldAvailable
+            && !silence.spectralBalanceAvailable
+            && silence.getTechnicalChecksAvailable() == 3
+            && silence.createSummary().contains("unavailable: insufficient stereo signal")
+            && silence.createMarkdownReport().contains("Stereo correlation:** unavailable")
+            && unavailableComparison.contains("change not comparable")
+            && unavailableComparison.contains("available technical checks differ")
+            && unavailableComparison.contains("do not interpret the score change")
+            && differentChecks.getTechnicalChecksAvailable() == stereo.getTechnicalChecksAvailable()
+            && !RenderVerificationAnalyzer::haveComparableTechnicalChecks(stereo, differentChecks)
+            && bass.spectralBalanceAvailable && bass.upperMidBalanceAvailable
+            && bass.lowBandShareDb > -0.5f && stereo.lowBandShareDb < -10.0f
+            && bass.lowBandMonoFoldAvailable && std::abs(bass.lowBandMonoFoldDb) < 0.05f
+            && oneSidedBass.lowBandMonoFoldAvailable && std::abs(oneSidedBass.lowBandMonoFoldDb + 3.0103f) < 0.05f
+            && cancelledBass.lowBandMonoFoldAvailable && cancelledBass.lowBandMonoFoldDb < -40.0f
+            && cancelledBass.monoFoldLossDb > -0.5f
+            && upperMid.upperMidMonoFoldAvailable && std::abs(upperMid.upperMidMonoFoldDb) < 0.05f
+            && cancelledUpperMid.upperMidMonoFoldAvailable && cancelledUpperMid.upperMidMonoFoldDb < -40.0f
+            && cancelledUpperMid.monoFoldLossDb > -0.5f
+            && !silence.upperMidMonoFoldAvailable && !monoBass.upperMidMonoFoldAvailable
+            && cancelledUpperMid.createSummary().contains("upper-mid cancellation")
+            && cancelledUpperMid.createMarkdownReport().contains("2-6 kHz mono-fold level change")
+            && RenderVerificationAnalyzer::createComparisonRecommendations(upperMid, cancelledUpperMid).contains("upper-mid cancellation")
+            && RenderVerificationAnalyzer::createComparisonSummary(upperMid, cancelledUpperMid).contains("2-6 kHz mono-fold")
+            && RenderVerificationAnalyzer::createComparisonMarkdownReport(upperMid, cancelledUpperMid).contains("2-6 kHz mono-fold")
+            && !silence.lowBandMonoFoldAvailable && !shortBass.lowBandMonoFoldAvailable
+            && !monoBass.lowBandMonoFoldAvailable && monoBass.createSummary().contains("not applicable to mono")
+            && cancelledBass.createSummary().contains("listen for bass cancellation")
+            && cancelledBass.createMarkdownReport().contains("20-160 Hz mono-fold level change")
+            && RenderVerificationAnalyzer::createComparisonRecommendations(bass, cancelledBass).contains("bass cancellation")
+            && RenderVerificationAnalyzer::createComparisonSummary(bass, cancelledBass).contains("20-160 Hz mono-fold level change")
+            && RenderVerificationAnalyzer::createComparisonMarkdownReport(bass, cancelledBass).contains("20-160 Hz mono-fold level change")
+            && !RenderVerificationAnalyzer::createComparisonRecommendations(cancelledBass, bass).contains("bass cancellation")
+            && upperMid.upperMidBandShareDb > -0.5f && stereo.upperMidBandShareDb < -10.0f
+            && std::abs(stereo.lowBandShareDb - antiPhase.lowBandShareDb) < 0.1f
+            && RenderVerificationAnalyzer::createComparisonRecommendations(stereo, bass).contains("low-end buildup")
+            && RenderVerificationAnalyzer::createComparisonRecommendations(stereo, upperMid).contains("harshness")
+            && !RenderVerificationAnalyzer::createComparisonRecommendations(stereo, stereo).contains("low-end buildup")
+            && !RenderVerificationAnalyzer::createComparisonRecommendations(weakBassReference, weakBass).contains("low-end buildup")
+            && !RenderVerificationAnalyzer::createComparisonRecommendations(stereo, differentRateBass).contains("low-end buildup")
+            && RenderVerificationAnalyzer::createComparisonMarkdownReport(stereo, bass).contains("Relative 20-160 Hz energy")
             && dcOffset.dcOffsetDbfs > -35.0f && dcOffset.dcOffsetDbfs < -33.0f
             && stereo.getTechnicalChecksAvailable() == 4
             && antiPhase.getTechnicalScorePercent() < stereo.getTechnicalScorePercent()

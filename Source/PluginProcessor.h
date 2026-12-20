@@ -2,6 +2,7 @@
 
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "AI/AudioFeatures.h"
+#include "AI/CodecAudition.h"
 #include "AI/DirectiveTargetLimits.h"
 #include "AI/DemoTrialManager.h"
 #include "AI/InstrumentClassifier.h"
@@ -22,9 +23,11 @@
 #include "DSP/StandaloneStreamingSource.h"
 
 #include <array>
+#include <memory>
 #include <atomic>
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -53,6 +56,8 @@ public:
         float effectiveRoleConfidence = 0.0f;
         bool effectiveRoleManuallySet = false;
         aiautopan::MixSection detectedSection = aiautopan::MixSection::Idle;
+        int sectionSceneSelection = 0;
+        int sectionTimelineScene = 0;
         float currentPan = 0.0f;
         float targetPan = 0.0f;
         float currentWidth = 1.0f;
@@ -131,6 +136,8 @@ public:
         bool lastBlockWasOffline = false;
         bool economyAnalysis = false;
         juce::String analysisFreshness;
+        bool analysisChangeCheckAvailable = false;
+        bool analysisChangesDetected = false;
         float mixLRBalance = 0.0f;
         float maskingScore = 0.0f;
         double hostBpm = 128.0;
@@ -146,6 +153,7 @@ public:
         bool canRedo = false;
         bool deltaListenActive = false;
         bool listenRefActive = false;
+        int codecAuditionMode = 0;
         bool localRefAudioReady = false;
         bool refChorusLoopOnly = true;
         int activeRefBankSlot = 0;
@@ -170,6 +178,8 @@ public:
         bool standaloneBuffering = false;
         bool standaloneReadError = false;
         bool standaloneRecordingInterrupted = false;
+        bool standaloneRecordingWriteFailed = false;
+        bool standaloneRecordingRateChanged = false;
         float standalonePosition01 = 0.0f;
         float standaloneDurationSec = 0.0f;
         juce::String standaloneFileName;
@@ -273,7 +283,9 @@ public:
     UIStateSnapshot getUIStateSnapshot() const;
     static juce::String formatReferenceComparison(const UIStateSnapshot& snapshot);
     static juce::String describeAnalysisChanges(const std::vector<aiautopan::MixTrackSnapshot>& baseline,
-                                               const std::vector<aiautopan::MixTrackSnapshot>& current);
+                                               const std::vector<aiautopan::MixTrackSnapshot>& current,
+                                               bool* changesDetected = nullptr);
+    static juce::String formatMixSafetyCues(const std::vector<aiautopan::MixTrackSnapshot>& tracks);
     juce::String getSessionDiagnostics() const;
     static uint32_t analysisSyncInterval(int linkedCount, bool economy) noexcept
     {
@@ -285,6 +297,11 @@ public:
     void setManualPanFromRadar(float pan);
     void applyGenrePresetDefaults(int genreIndex);
     bool loadReferenceTrack(const juce::File& file);
+    bool installCodecAudition(std::shared_ptr<const aiautopan::CodecAuditionData> data);
+    bool setCodecAuditionMode(int mode) noexcept;
+    void stopCodecAudition() noexcept { codecAuditionMode.store(0, std::memory_order_relaxed); }
+    int getCodecAuditionMode() const noexcept { return codecAuditionMode.load(std::memory_order_relaxed); }
+    bool hasCodecAudition() const noexcept { return codecAuditionSource.hasSource(); }
     void clearReferenceTrack();
     void applyMixDoctorAutoFix();
     void autoEqAllTracksForPlacement(); // v25.2: 1-Click Intelligent Mix-Placement Auto-EQ across all tracks
@@ -345,6 +362,10 @@ public:
     bool isPendingMasterPreviewActive() const noexcept;
     juce::String getPendingWholeSongReviewText(bool includeAllTracks = false) const;
     juce::String getLastMixDeliveryReport() const;
+    uint32_t getLastMixDeliveryEpoch() const;
+    bool stopWaitingForMixDelivery(uint32_t expectedEpoch);
+    juce::String getLastHistoryDeliveryReport() const;
+    juce::String getLastProposalHistoryDeliveryReport() const;
     std::vector<PendingMixTrackChoice> getPendingWholeSongTrackChoices() const;
     bool setPendingWholeSongTrackIncluded(uint64_t reviewRevision, uint64_t targetInstanceId, bool included);
     bool setPendingSectionSettings(uint64_t reviewRevision, uint64_t targetInstanceId, int section,
@@ -398,11 +419,25 @@ public:
     // v42.0: Offline Ed25519 License Key Activation, Remote Multi-Track Mixer, and Global Multi-Track Undo/Redo
     bool activateDemoLicenseKey(const juce::String& keyText);
     void sendRemoteTrackCommand(const aiautopan::RemoteTrackCommand& cmd);
-    void undoLastMixAction();
+    bool undoLastMixAction();
+    bool sendProposalHistory(bool redo);
+    uint32_t getLastProposalHistoryEpoch() const noexcept { return lastProposalHistoryReportEpoch.load(std::memory_order_relaxed); }
+    bool stopWaitingForProposalHistory(uint32_t expectedEpoch);
     void undoLastLocalMixAction();
-    void redoLastMixAction();
+    enum class ProposalUndoResult { Restored, NoProposal, Changed };
+    ProposalUndoResult undoLastReceivedProposal(uint32_t expectedEpoch = 0);
+    ProposalUndoResult redoLastReceivedProposal(uint32_t expectedEpoch = 0);
+    bool redoLastMixAction();
     bool canUndoMix() const;
     bool canRedoMix() const;
+    aiautopan::SectionTimeline getSectionTimeline() const;
+    aiautopan::SectionTimeline getDetectedSectionTimeline() const;
+    bool wasSectionTimelineCaptureInterrupted() const;
+    bool hasInvalidSectionTimelineState() const noexcept { return invalidSectionTimelineState.load(std::memory_order_relaxed); }
+    bool hasInvalidSectionTrimState() const noexcept { return invalidSectionTrimState.load(std::memory_order_relaxed); }
+    bool isSectionRenderReady() const noexcept { return sectionRenderReady.load(std::memory_order_acquire); }
+    bool publishSectionTimeline(const aiautopan::SectionTimeline& timeline);
+    juce::String getSectionTimelineDeliveryReport() const;
     uint64_t getSelfInstanceId() const noexcept { return instanceId; }
 
     // v43.0: Delta Listen, Loudness-Matched Reference A/B Player, Loudness Reset, Host Automation Writer & Factory Presets
@@ -421,11 +456,17 @@ public:
     int getActiveReferenceBankSlot() const noexcept { return currentRefBankSlot.load(std::memory_order_relaxed); }
     void setReferenceChorusLoopOnly(bool loopChorus) noexcept { atomicRefChorusLoopOnly.store(loopChorus, std::memory_order_relaxed); }
     bool isReferenceChorusLoopOnly() const noexcept { return atomicRefChorusLoopOnly.load(std::memory_order_relaxed); }
-    void setUserEq6OffsetDb(int bandIdx, float offsetDb) noexcept;
+    void setUserEq6OffsetDb(int bandIdx, float offsetDb);
     float getUserEq6OffsetDb(int bandIdx) const noexcept;
-    void resetUserEq6Offsets() noexcept;
+    void resetUserEq6Offsets();
     aiautopan::BatchRenderResult renderOfflineStemsBatch(const std::vector<juce::File>& stemFiles, const juce::File& outWavFile);
 
+    // Learned role corrections: a role the user picks by hand is remembered (locally) together with the
+    // sound it was chosen for. Index 0 is "Auto" and is ignored; index N means role N-1.
+    void recordUserRoleCorrection(int roleOverrideIndex);
+    void resetLearnedRoleCorrections();
+    size_t getLearnedRoleCorrectionCount() const;
+    std::shared_ptr<const aiautopan::RoleCorrectionStore> snapshotLearnedRoleCorrections() const;
     // v45.0: Standalone Transport Player + Real-Time Processed WAV Recorder
     bool isStandaloneAppWrapper() const noexcept { return wrapperType == wrapperType_Standalone; }
     bool loadStandaloneAudioFile(const juce::File& file, bool* truncated = nullptr);
@@ -454,6 +495,8 @@ private:
     friend struct AIAutoPanTestAccess;
 #endif
     void timerCallback() override;
+    bool finishStandaloneRecordingStart(double sampleRate);
+    void publishStandaloneBuffering(bool buffering, uint64_t expectedPlayingState) noexcept;
     void parameterChanged(const juce::String& parameterID, float newValue) override;
     void handleAsyncUpdate() override;
     static uint64_t generateInstanceId() noexcept;
@@ -479,6 +522,13 @@ private:
     void updateOutputLatency(int limiterPreset);
 
     aiautopan::InstrumentClassifier classifier;
+    mutable std::mutex roleCorrectionMutex;
+    aiautopan::RoleCorrectionStore roleCorrections;
+    std::array<float, aiautopan::RoleCorrectionStore::kFeatureDim> lastRoleFeatures {};
+    bool hasLastRoleFeatures = false;
+    static juce::File getLearnedRoleCorrectionFile();
+    void loadLearnedRoleCorrections();
+    void saveLearnedRoleCorrections() const;
     mutable aiautopan::MixBusIPC mixBus;
 
     // v25.0 / v51.1 Instant simultaneous global-function sync across all linked instances
@@ -529,20 +579,36 @@ private:
     uint32_t lastSeenAutoFixEpoch = 0;
     uint32_t lastSeenMixRecallEpoch = 0;
     uint32_t lastSeenDirectiveEpoch = 0;
+    uint32_t lastSeenSectionTimelineEpoch = 0;
+    uint32_t pendingSectionTimelineReceiptEpoch = 0;
+    aiautopan::SectionTimelineReceipt pendingSectionTimelineReceipt = aiautopan::SectionTimelineReceipt::Pending;
+    std::atomic<uint32_t> lastSectionTimelineSentEpoch { 0 };
+    mutable std::mutex sectionTimelineMutex;
+    aiautopan::SectionTimeline sectionTimeline {};
+    aiautopan::SectionTimelineCapture sectionTimelineCapture {};
+    std::atomic<bool> invalidSectionTimelineState { false };
+    std::atomic<bool> invalidSectionTrimState { false };
     uint32_t lastSeenUndoEpoch = 0;
+    uint32_t lastSeenProposalHistoryEpoch = 0;
     uint32_t lastSeenRedoEpoch = 0;
     uint32_t lastSeenRemoteCmdSeq = 0;
     std::atomic<bool> reoptimizeRequested { false };
     std::atomic<bool> autoFixBroadcastRequested { false };
 
     void applyLocalAutoFix();
-    aiautopan::DirectiveReceipt applyMasterDirective(const aiautopan::SharedTrackDirective& d);
+    aiautopan::DirectiveReceipt applyMasterDirective(const aiautopan::SharedTrackDirective& d,
+                                                      juce::ValueTree* undoSnapshot = nullptr);
+    void registerProposalUndoGuard(uint32_t directiveEpoch, const juce::ValueTree& directiveSnapshot);
     void applyRemoteTrackCommand(const aiautopan::RemoteTrackCommand& cmd);
-    void pushLocalUndoSnapshot(unsigned int coalesceKey = 0);
+    juce::ValueTree pushLocalUndoSnapshot(unsigned int coalesceKey = 0);
     juce::ValueTree captureLocalUndoState();
     void restoreLocalUndoState(juce::ValueTree state);
-    void performLocalUndo();
-    void performLocalRedo();
+    void clearProposalUndoGuard();
+    aiautopan::DirectiveReceipt applyMasterDirectiveWithUndoGuard(
+        const aiautopan::SharedTrackDirective& incoming, uint32_t directiveEpoch);
+    bool performLocalUndo();
+    bool performLocalRedo();
+    void acknowledgeHistory(uint32_t epoch, aiautopan::HistoryReceipt result);
     void finalizeMasterListenAndMix(const aiautopan::SolverSettings& settings);
     bool publishWholeSongDirectives(std::vector<aiautopan::MixTrackSnapshot> songSummary,
                                     const aiautopan::SolverSettings& settings,
@@ -687,6 +753,8 @@ private:
         float worstCorrelation = 1.0f;      // Worst-case stereo phase correlation across the whole song
         float maxResonanceSeverity = 0.0f;  // Worst-case resonance spike across the whole song
         float maxResonanceFreqHz = 3000.0f;
+        float fallbackHeldPeakDbTp = -90.0f;
+        bool capturedAnalysisPeak = false;
         // v50.0 Section-aware Mix Breakdown / Drop / Buildup tracking
         std::array<int, 3> sectionFrames {};
         std::array<float, 3> sectionRmsSum {};
@@ -696,6 +764,8 @@ private:
     static constexpr int kAnalysisTimerRateHz = 25;
     std::atomic<int> atomicStemSoloIdx { 0 };
     bool masterListeningActive = false;
+    uint32_t masterAnalysisPeakEpoch = 0;
+    uint32_t lastSeenAnalysisPeakEpoch = 0;
     bool rawAnalysisAvailable = false;
     bool extendingPlayedAnalysis = false;
     int64_t extensionBaselineFrames = 0;
@@ -706,6 +776,7 @@ private:
     bool masterSawTransportPlaying = false;
     std::unique_ptr<aiautopan::LoopAnalysisGate> loopAnalysis;
     bool loopAnalysisWaiting = false;
+    bool loopPeakCaptureStarted = false;
     bool loopAnalysisFailed = false;
     double loopAnalysisStart = 0.0;
     double loopAnalysisEnd = 0.0;
@@ -723,6 +794,12 @@ private:
     std::vector<std::pair<uint64_t, juce::String>> lastMixDeliveryTracks;
     uint32_t pendingDirectiveReceiptEpoch = 0;
     aiautopan::DirectiveReceipt pendingDirectiveReceipt = aiautopan::DirectiveReceipt::Pending;
+    uint32_t pendingHistoryReceiptEpoch = 0;
+    aiautopan::HistoryReceipt pendingHistoryReceipt = aiautopan::HistoryReceipt::Pending;
+    std::atomic<uint32_t> lastHistoryReportEpoch { 0 };
+    uint32_t pendingProposalHistoryReceiptEpoch = 0;
+    aiautopan::ProposalHistoryReceipt pendingProposalHistoryReceipt = aiautopan::ProposalHistoryReceipt::Pending;
+    std::atomic<uint32_t> lastProposalHistoryReportEpoch { 0 };
     std::vector<TrackSongAccumulator> songTrackAccums;
     std::vector<std::pair<uint64_t, std::string>> observedAnalysisTracks;
     std::vector<int> songCoOccFrames; // v50.0: kMaxMixTracks x kMaxMixTracks concurrent frame matrix
@@ -869,6 +946,11 @@ private:
     mutable std::mutex undoMutex;
     std::vector<juce::ValueTree> undoStack;
     std::vector<juce::ValueTree> redoStack;
+    juce::ValueTree guardedProposalUndoState;
+    juce::ValueTree guardedProposalPostState;
+    juce::ValueTree guardedProposalRedoState;
+    juce::ValueTree guardedProposalPreState;
+    uint32_t guardedProposalEpoch = 0;
     int64_t lastUndoSnapshotMs = 0;
     unsigned int lastUndoCoalesceKey = 0;
 
@@ -900,6 +982,16 @@ private:
 
     // v45.0 state: Standalone Transport Player + Threaded WAV Recorder, Background Batch Worker, Kick Sub-Waveform, Solo/Mute & Section Scene Morph
     aiautopan::StandaloneSourceExchange<aiautopan::StandaloneStreamingSource> standaloneSource;
+    aiautopan::StandaloneSourceExchange<aiautopan::CodecAuditionData> codecAuditionSource;
+    std::atomic<int> codecAuditionMode { 0 };
+    std::atomic<double> codecAuditionHostRate { 44100.0 };
+    std::atomic<bool> codecAuditionAbort { false };
+    std::atomic<bool> codecAuditionFading { false };
+    uint64_t codecAuditionGeneration = 0;
+    double codecAuditionPosition = 0.0;
+    float codecAuditionFade = 0.0f;
+    float codecAuditionEncodedMix = 0.0f;
+    bool codecAuditionGuardDirty = false;
     struct MasterPreviewSource
     {
         aiautopan::AutoMasterProfile profile;
@@ -916,7 +1008,12 @@ private:
     std::atomic<bool> standaloneBuffering { false };
     std::atomic<bool> standaloneReadError { false };
     std::atomic<bool> standaloneRecordingInterrupted { false };
+    std::atomic<bool> standaloneRecordingWriteFailed { false };
+    std::atomic<bool> standaloneRecordingRateChanged { false };
     std::atomic<bool> standaloneRecorderNeedsClose { false };
+    std::atomic<double> standaloneHostSampleRate { 44100.0 };
+    std::atomic<double> standaloneRecordingSampleRate { 0.0 };
+    std::atomic_flag standaloneRecorderTransition = ATOMIC_FLAG_INIT;
 
     juce::TimeSliceThread wavRecorderThread { "SmartassWAVRecorder" };
     juce::SpinLock wavWriterLock;
@@ -931,6 +1028,9 @@ private:
         std::vector<juce::File> files;
         juce::File outFile;
         aiautopan::BatchRenderOptions options;
+#if defined(AIAUTOPAN_TEST_ACCESS)
+        bool simulateAllocationFailure = false;
+#endif
     };
     std::unique_ptr<BatchRenderWorker> batchWorker;
     std::atomic<float> batchProgress01 { 0.0f };
@@ -951,16 +1051,18 @@ private:
     std::atomic<bool> atomicAudibleBySoloMute { true };
     float soloMuteGainSmoothed = 1.0f;
 
-    struct SectionTrimSlot
+    using SectionTrimSlot = aiautopan::SectionTrim;
+    struct SectionRenderSnapshot
     {
-        std::array<float, 6> eq6Db {};
-        float gainTrimDb = 0.0f;
-        float depthTrim = 0.0f;
-        float widthTrim = 0.0f;
-        float panTrim = 0.0f;
-        float compThreshTrimDb = 0.0f;
-        float tailScale = 1.0f;
+        aiautopan::SectionTimeline timeline;
+        std::array<SectionTrimSlot, 3> slots {};
+        aiautopan::SectionTargetBase base;
+        int fallbackScene = 0;
     };
+    bool publishSectionRenderSnapshot(std::shared_ptr<const SectionRenderSnapshot> snapshot, uint64_t expectedRevision,
+                                      uint64_t expectedControlRevision);
+    void refreshSectionRenderTrims();
+    mutable std::mutex sectionTrimMutex;
     std::array<SectionTrimSlot, 3> sectionTrimSlots {}; // 0=Drop, 1=Breakdown, 2=Buildup
     int activeSectionSlotIdx = 0;
     int sectionCandidateIdx = 0;
@@ -968,6 +1070,22 @@ private:
     SectionTrimSlot morphedSectionTrim {};
     bool sectionMorphWasEnabled = false;
     bool sectionMorphFadingOut = false;
+    mutable std::mutex sectionRenderPublishMutex;
+    std::mutex sectionRestoreMutex;
+    std::atomic<uint64_t> sectionRestoreRevision { 0 };
+    std::atomic<uint64_t> sectionControlRevision { 0 };
+    std::atomic<bool> sectionRenderReady { false };
+    std::shared_ptr<const SectionRenderSnapshot> currentSectionRenderSnapshot;
+    aiautopan::StandaloneSourceExchange<SectionRenderSnapshot> sectionRenderSource;
+    std::optional<SectionRenderSnapshot> offlineSectionRenderSnapshot;
+    SectionTrimSlot audioSectionTrim {};
+    bool audioSectionActive = false;
+    bool audioSectionWasOffline = false;
+    bool audioSectionHasExpectedSamples = false;
+    uint64_t audioSectionRestoreRevision = 0;
+    int64_t audioSectionExpectedSamples = 0;
+    double audioSectionExpectedPpq = 0.0;
+    double audioSectionPreviousPpq = 0.0;
 
     // v49.0: High-track-count IPC/solver cadence scaling (preserves 25 Hz timing while keeping 100-track sessions fast)
     uint32_t highTrackSyncTickDiv = 0;

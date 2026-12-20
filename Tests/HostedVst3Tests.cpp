@@ -72,7 +72,8 @@ int main(int argc, char* argv[])
     auto* lookahead = findParameter(*original, "3ms Lookahead Dynamics");
     auto* economy = findParameter(*original, "Economy Background Analysis");
     auto* sectionTime = findParameter(*original, "Section Transition Time");
-    if (!mode || !pan || !lookahead || !economy || !sectionTime)
+    auto* sectionScene = findParameter(*original, "Section Scene Selection");
+    if (!mode || !pan || !lookahead || !economy || !sectionTime || !sectionScene)
     {
         std::cerr << "Required host parameters were not exposed.\n";
         return 1;
@@ -82,6 +83,7 @@ int main(int argc, char* argv[])
     lookahead->setValueNotifyingHost(1.0f);
     economy->setValueNotifyingHost(1.0f);
     sectionTime->setValueNotifyingHost(0.5f);
+    sectionScene->setValueNotifyingHost(2.0f / 3.0f);
     original->prepareToPlay(48000.0, 256);
     {
         std::unique_ptr<juce::AudioProcessorEditor> editor(original->createEditor());
@@ -109,11 +111,14 @@ int main(int argc, char* argv[])
     auto* restoredLookahead = findParameter(*restored, "3ms Lookahead Dynamics");
     auto* restoredEconomy = findParameter(*restored, "Economy Background Analysis");
     auto* restoredSectionTime = findParameter(*restored, "Section Transition Time");
-    if (!restoredPan || !restoredMode || !restoredLookahead || !restoredEconomy || !restoredSectionTime || !processBlock(*restored)
+    auto* restoredSectionScene = findParameter(*restored, "Section Scene Selection");
+    if (!restoredPan || !restoredMode || !restoredLookahead || !restoredEconomy || !restoredSectionTime
+        || !restoredSectionScene || !processBlock(*restored)
         || std::abs(restoredPan->getValue() - 0.675f) > 0.01f
         || restoredMode->getValue() < 0.99f || restoredLookahead->getValue() < 0.99f
         || restoredEconomy->getValue() < 0.99f
         || std::abs(restoredSectionTime->getValue() - 0.5f) > 0.001f
+        || std::abs(restoredSectionScene->getValue() - 2.0f / 3.0f) > 0.001f
         || latency <= 0 || restored->getLatencySamples() != latency)
     {
         std::cerr << "Hosted state, parameter or latency roundtrip failed.\n";
@@ -121,8 +126,9 @@ int main(int argc, char* argv[])
     }
     restoredPan->setValueNotifyingHost(0.25f);
     restoredEconomy->setValueNotifyingHost(0.0f);
+    restoredSectionScene->setValueNotifyingHost(1.0f);
     if (!processBlock(*restored) || std::abs(restoredPan->getValue() - 0.25f) > 0.01f
-        || restoredEconomy->getValue() > 0.01f)
+        || restoredEconomy->getValue() > 0.01f || restoredSectionScene->getValue() < 0.99f)
     {
         std::cerr << "Hosted parameter automation failed.\n";
         return 1;

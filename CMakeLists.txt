@@ -1,8 +1,23 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(AIAutoPanVST VERSION 1.0.0.1 LANGUAGES C CXX)
+project(AIAutoPanVST VERSION 1.0.0.13 LANGUAGES C CXX)
+
+include(CTest)
 
 option(SMARTASS_BUILD_DEMO_TARGET "Build separate 14-day expiring Demo VST3 & Standalone alongside Full version" ON)
+option(SMARTASS_ENABLE_HOSTED_VST3_TESTS "Register the hosted VST3 integration test" OFF)
+set(SMARTASS_AAX_SDK_PATH "" CACHE PATH "Path to the Avid AAX SDK; when set, an AAX build is added (the SDK is not distributed here)")
+
+set(SMARTASS_PLUGIN_FORMATS VST3 Standalone)
+if(APPLE)
+    list(APPEND SMARTASS_PLUGIN_FORMATS AU)
+endif()
+if(SMARTASS_AAX_SDK_PATH)
+    if(NOT EXISTS "${SMARTASS_AAX_SDK_PATH}")
+        message(FATAL_ERROR "SMARTASS_AAX_SDK_PATH does not exist: ${SMARTASS_AAX_SDK_PATH}")
+    endif()
+    list(APPEND SMARTASS_PLUGIN_FORMATS AAX)
+endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -10,6 +25,9 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 # Add local JUCE 8
 add_subdirectory(third_party/JUCE)
+if(SMARTASS_AAX_SDK_PATH)
+    juce_set_aax_sdk_path("${SMARTASS_AAX_SDK_PATH}")
+endif()
 
 juce_add_plugin(AIAutoPanVST
     COMPANY_NAME "Grouvya!"
@@ -22,7 +40,7 @@ juce_add_plugin(AIAutoPanVST
     COPY_PLUGIN_AFTER_BUILD FALSE
     PLUGIN_MANUFACTURER_CODE Grvy
     PLUGIN_CODE Smrt
-    FORMATS VST3 Standalone
+    FORMATS ${SMARTASS_PLUGIN_FORMATS}
     PRODUCT_NAME "Smartass VST"
     ICON_BIG "${CMAKE_CURRENT_SOURCE_DIR}/Resources/SmartassVST_Icon.png"
     ICON_SMALL "${CMAKE_CURRENT_SOURCE_DIR}/Resources/SmartassVST_Icon.png"
@@ -78,7 +96,7 @@ if(SMARTASS_BUILD_DEMO_TARGET)
         COPY_PLUGIN_AFTER_BUILD FALSE
         PLUGIN_MANUFACTURER_CODE Grvy
         PLUGIN_CODE SmrD
-        FORMATS VST3 Standalone
+        FORMATS ${SMARTASS_PLUGIN_FORMATS}
         PRODUCT_NAME "Smartass VST Demo"
         ICON_BIG "${CMAKE_CURRENT_SOURCE_DIR}/Resources/SmartassVST_Icon.png"
         ICON_SMALL "${CMAKE_CURRENT_SOURCE_DIR}/Resources/SmartassVST_Icon.png"
@@ -147,6 +165,7 @@ target_include_directories(AIAutoPanTests
 target_compile_definitions(AIAutoPanTests
     PRIVATE
         SMARTASS_DEMO_VERSION=0
+        AIAUTOPAN_TEST_ACCESS=1
 )
 target_link_libraries(AIAutoPanTests
     PRIVATE
@@ -180,6 +199,49 @@ add_executable(HostedVst3Tests EXCLUDE_FROM_ALL Tests/HostedVst3Tests.cpp)
 target_compile_definitions(HostedVst3Tests PRIVATE
     JUCE_PLUGINHOST_VST3=1 JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_DIRECT2D=0)
 target_link_libraries(HostedVst3Tests PRIVATE juce::juce_audio_utils)
+
+add_executable(SmartassBatchCLI Tools/SmartassBatchCLI.cpp)
+target_include_directories(SmartassBatchCLI PRIVATE Source)
+target_compile_definitions(SmartassBatchCLI PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+target_link_libraries(SmartassBatchCLI PRIVATE
+    juce::juce_audio_utils
+    juce::juce_dsp
+    juce::juce_recommended_config_flags
+    juce::juce_recommended_warning_flags
+)
+
+add_executable(InputFuzzTests Tests/InputFuzzTests.cpp)
+target_include_directories(InputFuzzTests PRIVATE Source)
+target_compile_definitions(InputFuzzTests PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+target_link_libraries(InputFuzzTests PRIVATE juce::juce_audio_utils juce::juce_dsp)
+
+# Mix-intelligence units (learned roles, closed-loop planning, explainer, section levels, group masking)
+# and a golden-audio regression that renders deterministic synthetic stems end to end.
+foreach(mix_test MixIntelligenceTests GoldenMixTests)
+    add_executable(${mix_test} Tests/${mix_test}.cpp)
+    target_include_directories(${mix_test} PRIVATE Source)
+    target_compile_definitions(${mix_test} PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+    target_link_libraries(${mix_test} PRIVATE juce::juce_audio_utils juce::juce_dsp)
+endforeach()
+if(MSVC)
+    target_link_options(MixIntelligenceTests PRIVATE "/STACK:8388608")
+    target_link_options(GoldenMixTests PRIVATE "/STACK:8388608")
+endif()
+
+if(BUILD_TESTING)
+    add_test(NAME AutoMixTelemetryTests COMMAND AutoMixTelemetryTests)
+    add_test(NAME AIAutoPanTests COMMAND AIAutoPanTests)
+    add_test(NAME RenderScreenshots COMMAND RenderScreenshots)
+    add_test(NAME SmartassBatchCLIHelp COMMAND SmartassBatchCLI --help)
+    set_tests_properties(SmartassBatchCLIHelp PROPERTIES PASS_REGULAR_EXPRESSION "SmartassBatchCLI")
+    add_test(NAME InputFuzzTests COMMAND InputFuzzTests)
+    add_test(NAME MixIntelligenceTests COMMAND MixIntelligenceTests)
+    add_test(NAME GoldenMixTests COMMAND GoldenMixTests)
+    if(SMARTASS_ENABLE_HOSTED_VST3_TESTS)
+        add_test(NAME HostedVst3Tests
+                 COMMAND HostedVst3Tests "$<TARGET_FILE:AIAutoPanVST_VST3>")
+    endif()
+endif()
 
 # Private offline Ed25519 license key generator CLI + native GUI for Grouvya! (not bundled in public installers)
 add_executable(SmartassKeygen
