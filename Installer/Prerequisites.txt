@@ -1,0 +1,8 @@
+Smartass VST requires the Microsoft Visual C++ Redistributable for x64.
+The installer does not include it. If it is not already installed, or is
+older than the build tools used for this release, install the latest
+supported version from Microsoft before running the plugin or standalone app:
+
+https://aka.ms/vc14/vc_redist.x64.exe
+
+The redistributable has its own installer and license terms.

@@ -1,0 +1,35 @@
+# 1 "C:/Users/Grouv/.copilot/session-state/fdad8949-32d2-4c7a-bb41-5b39da8062f8/files/portable-build/cmake-3.31.6-windows-x86_64/share/cmake-3.31/Modules/CXX-DetectStdlib.h"
+# 1 "<built-in>" 1
+# 1 "<built-in>" 3
+# 536 "<built-in>" 3
+# 1 "<command line>" 1
+# 1 "<built-in>" 2
+# 1 "C:/Users/Grouv/.copilot/session-state/fdad8949-32d2-4c7a-bb41-5b39da8062f8/files/portable-build/cmake-3.31.6-windows-x86_64/share/cmake-3.31/Modules/CXX-DetectStdlib.h" 2
+# 1 "C:\\Users\\Grouv\\.copilot\\session-state\\fdad8949-32d2-4c7a-bb41-5b39da8062f8\\files\\cpp-toolchain\\node_modules\\@ryoppippi\\zig-win32-x64\\lib\\libcxx\\include/version" 1 3
+# 267 "C:\\Users\\Grouv\\.copilot\\session-state\\fdad8949-32d2-4c7a-bb41-5b39da8062f8\\files\\cpp-toolchain\\node_modules\\@ryoppippi\\zig-win32-x64\\lib\\libcxx\\include/version" 3
+# 1 "C:\\Users\\Grouv\\.copilot\\session-state\\fdad8949-32d2-4c7a-bb41-5b39da8062f8\\files\\cpp-toolchain\\node_modules\\@ryoppippi\\zig-win32-x64\\lib\\libcxx\\include/__config" 1 3
+# 14 "C:\\Users\\Grouv\\.copilot\\session-state\\fdad8949-32d2-4c7a-bb41-5b39da8062f8\\files\\cpp-toolchain\\node_modules\\@ryoppippi\\zig-win32-x64\\lib\\libcxx\\include/__config" 3
+# 1 "C:\\Users\\Grouv\\.copilot\\session-state\\fdad8949-32d2-4c7a-bb41-5b39da8062f8\\files\\cpp-toolchain\\node_modules\\@ryoppippi\\zig-win32-x64\\lib\\libcxx\\include/__configuration/abi.h" 1 3
+# 14 "C:\\Users\\Grouv\\.copilot\\session-state\\fdad8949-32d2-4c7a-bb41-5b39da8062f8\\files\\cpp-toolchain\\node_modules\\@ryoppippi\\zig-win32-x64\\lib\\libcxx\\include/__configuration/abi.h" 3
+# 1 "C:\\Users\\Grouv\\.copilot\\session-state\\fdad8949-32d2-4c7a-bb41-5b39da8062f8\\files\\cpp-toolchain\\node_modules\\@ryoppippi\\zig-win32-x64\\lib\\libcxx\\include/__configuration/compiler.h" 1 3
+# 17 "C:\\Users\\Grouv\\.copilot\\session-state\\fdad8949-32d2-4c7a-bb41-5b39da8062f8\\files\\cpp-toolchain\\node_modules\\@ryoppippi\\zig-win32-x64\\lib\\libcxx\\include/__configuration/compiler.h" 3
+# 15 "C:\\Users\\Grouv\\.copilot\\session-state\\fdad8949-32d2-4c7a-bb41-5b39da8062f8\\files\\cpp-toolchain\\node_modules\\@ryoppippi\\zig-win32-x64\\lib\\libcxx\\include/__configuration/abi.h" 2 3
+# 1 "C:\\Users\\Grouv\\.copilot\\session-state\\fdad8949-32d2-4c7a-bb41-5b39da8062f8\\files\\cpp-toolchain\\node_modules\\@ryoppippi\\zig-win32-x64\\lib\\libcxx\\include/__configuration/platform.h" 1 3
+# 17 "C:\\Users\\Grouv\\.copilot\\session-state\\fdad8949-32d2-4c7a-bb41-5b39da8062f8\\files\\cpp-toolchain\\node_modules\\@ryoppippi\\zig-win32-x64\\lib\\libcxx\\include/__configuration/platform.h" 3
+# 16 "C:\\Users\\Grouv\\.copilot\\session-state\\fdad8949-32d2-4c7a-bb41-5b39da8062f8\\files\\cpp-toolchain\\node_modules\\@ryoppippi\\zig-win32-x64\\lib\\libcxx\\include/__configuration/abi.h" 2 3
+# 19 "C:\\Users\\Grouv\\.copilot\\session-state\\fdad8949-32d2-4c7a-bb41-5b39da8062f8\\files\\cpp-toolchain\\node_modules\\@ryoppippi\\zig-win32-x64\\lib\\libcxx\\include/__configuration/abi.h" 3
+# 15 "C:\\Users\\Grouv\\.copilot\\session-state\\fdad8949-32d2-4c7a-bb41-5b39da8062f8\\files\\cpp-toolchain\\node_modules\\@ryoppippi\\zig-win32-x64\\lib\\libcxx\\include/__config" 2 3
+# 1 "C:\\Users\\Grouv\\.copilot\\session-state\\fdad8949-32d2-4c7a-bb41-5b39da8062f8\\files\\cpp-toolchain\\node_modules\\@ryoppippi\\zig-win32-x64\\lib\\libcxx\\include/__configuration/availability.h" 1 3
+# 14 "C:\\Users\\Grouv\\.copilot\\session-state\\fdad8949-32d2-4c7a-bb41-5b39da8062f8\\files\\cpp-toolchain\\node_modules\\@ryoppippi\\zig-win32-x64\\lib\\libcxx\\include/__configuration/availability.h" 3
+# 1 "C:\\Users\\Grouv\\.copilot\\session-state\\fdad8949-32d2-4c7a-bb41-5b39da8062f8\\files\\cpp-toolchain\\node_modules\\@ryoppippi\\zig-win32-x64\\lib\\libcxx\\include/__configuration/language.h" 1 3
+# 17 "C:\\Users\\Grouv\\.copilot\\session-state\\fdad8949-32d2-4c7a-bb41-5b39da8062f8\\files\\cpp-toolchain\\node_modules\\@ryoppippi\\zig-win32-x64\\lib\\libcxx\\include/__configuration/language.h" 3
+# 15 "C:\\Users\\Grouv\\.copilot\\session-state\\fdad8949-32d2-4c7a-bb41-5b39da8062f8\\files\\cpp-toolchain\\node_modules\\@ryoppippi\\zig-win32-x64\\lib\\libcxx\\include/__configuration/availability.h" 2 3
+# 18 "C:\\Users\\Grouv\\.copilot\\session-state\\fdad8949-32d2-4c7a-bb41-5b39da8062f8\\files\\cpp-toolchain\\node_modules\\@ryoppippi\\zig-win32-x64\\lib\\libcxx\\include/__configuration/availability.h" 3
+# 16 "C:\\Users\\Grouv\\.copilot\\session-state\\fdad8949-32d2-4c7a-bb41-5b39da8062f8\\files\\cpp-toolchain\\node_modules\\@ryoppippi\\zig-win32-x64\\lib\\libcxx\\include/__config" 2 3
+# 21 "C:\\Users\\Grouv\\.copilot\\session-state\\fdad8949-32d2-4c7a-bb41-5b39da8062f8\\files\\cpp-toolchain\\node_modules\\@ryoppippi\\zig-win32-x64\\lib\\libcxx\\include/__config" 3
+# 268 "C:\\Users\\Grouv\\.copilot\\session-state\\fdad8949-32d2-4c7a-bb41-5b39da8062f8\\files\\cpp-toolchain\\node_modules\\@ryoppippi\\zig-win32-x64\\lib\\libcxx\\include/version" 2 3
+# 271 "C:\\Users\\Grouv\\.copilot\\session-state\\fdad8949-32d2-4c7a-bb41-5b39da8062f8\\files\\cpp-toolchain\\node_modules\\@ryoppippi\\zig-win32-x64\\lib\\libcxx\\include/version" 3
+# 2 "C:/Users/Grouv/.copilot/session-state/fdad8949-32d2-4c7a-bb41-5b39da8062f8/files/portable-build/cmake-3.31.6-windows-x86_64/share/cmake-3.31/Modules/CXX-DetectStdlib.h" 2
+
+
+CMAKE-STDLIB-DETECT: libc++
