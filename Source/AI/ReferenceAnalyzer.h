@@ -18,8 +18,72 @@ struct ReferenceProfile
     std::array<float, kNumFreqBands> bandEnergies {};
     std::array<float, kNumBands24> bands24 {};
     float avgStereoWidth = 0.5f;
+    std::array<float, 3> band3Width { 0.15f, 0.50f, 0.65f }; // Low (<200Hz), Mid (200Hz-2kHz), High (>2kHz) stereo width
     float estimatedLufs = -9.5f; // v14.0: Reference target loudness for 1-Click Reference Clone
     float estimatedPlr = 7.5f;   // v14.0: Reference dynamic punch / crest factor (dB)
+    std::array<float, 3> band3Plr { 7.5f, 7.5f, 7.5f }; // Low (<200Hz), Mid (200-2kHz), High (>2kHz) crest/punch (dB)
+    bool hasBreakdownProfile = false;
+    std::array<float, kNumBands24> breakdownBands24 {};
+    float breakdownStereoWidth = 0.5f;
+    bool hasStemBalance = false;
+    float refVocalVsInstrDb = 0.0f; // Vocal RMS minus Instrumental RMS (dB)
+    float refBassVsDrumsDb = 0.0f;  // Bass RMS minus Drums RMS (dB)
+    std::array<std::array<float, kNumBands24>, 4> refStemGroupBands {}; // 0=Drums, 1=Bass, 2=Vocals, 3=Other
+    bool hasRoomProfile = false;
+    float refReverbDecayMs = 950.0f;    // Estimated RT60-like decay time (ms)
+    float refReverbPreDelayMs = 18.0f;  // Estimated early-reflection pre-delay (ms)
+    float refReverbWetHint = 0.16f;     // Estimated spatial/wet ambience [0..0.38]
+    float refSectionLiftDb = 3.0f;      // v83.0 Drop vs Breakdown energy lift (dB)
+
+    const std::array<float, kNumBands24>& getBands24ForSection(MixSection section) const noexcept
+    {
+        if (section == MixSection::Breakdown && hasBreakdownProfile)
+            return breakdownBands24;
+        return bands24;
+    }
+
+    // Blends two valid reference profiles (0.0 = A, 1.0 = B) for multi-reference target morphing.
+    static ReferenceProfile blendProfiles(const ReferenceProfile& a,
+                                          const ReferenceProfile& b,
+                                          float blendB01)
+    {
+        if (!a.valid) return b;
+        if (!b.valid) return a;
+        const float t = std::isfinite(blendB01) ? std::clamp(blendB01, 0.0f, 1.0f) : 0.5f;
+        const float inv = 1.0f - t;
+        ReferenceProfile out = a;
+        out.valid = true;
+        out.fileName = a.fileName + " + " + b.fileName;
+        for (size_t i = 0; i < out.bandEnergies.size(); ++i)
+            out.bandEnergies[i] = inv * a.bandEnergies[i] + t * b.bandEnergies[i];
+        for (size_t i = 0; i < out.bands24.size(); ++i)
+            out.bands24[i] = inv * a.bands24[i] + t * b.bands24[i];
+        out.avgStereoWidth = inv * a.avgStereoWidth + t * b.avgStereoWidth;
+        for (size_t i = 0; i < 3; ++i)
+        {
+            out.band3Width[i] = inv * a.band3Width[i] + t * b.band3Width[i];
+            out.band3Plr[i] = inv * a.band3Plr[i] + t * b.band3Plr[i];
+        }
+        out.estimatedLufs = inv * a.estimatedLufs + t * b.estimatedLufs;
+        out.estimatedPlr = inv * a.estimatedPlr + t * b.estimatedPlr;
+        out.hasBreakdownProfile = a.hasBreakdownProfile || b.hasBreakdownProfile;
+        for (size_t i = 0; i < out.breakdownBands24.size(); ++i)
+        {
+            const float ba = a.hasBreakdownProfile ? a.breakdownBands24[i] : a.bands24[i];
+            const float bb = b.hasBreakdownProfile ? b.breakdownBands24[i] : b.bands24[i];
+            out.breakdownBands24[i] = inv * ba + t * bb;
+        }
+        out.breakdownStereoWidth = inv * (a.hasBreakdownProfile ? a.breakdownStereoWidth : a.avgStereoWidth)
+                                 + t * (b.hasBreakdownProfile ? b.breakdownStereoWidth : b.avgStereoWidth);
+        out.hasStemBalance = a.hasStemBalance && b.hasStemBalance;
+        out.refVocalVsInstrDb = inv * a.refVocalVsInstrDb + t * b.refVocalVsInstrDb;
+        out.refBassVsDrumsDb = inv * a.refBassVsDrumsDb + t * b.refBassVsDrumsDb;
+        out.refReverbDecayMs = inv * a.refReverbDecayMs + t * b.refReverbDecayMs;
+        out.refReverbPreDelayMs = inv * a.refReverbPreDelayMs + t * b.refReverbPreDelayMs;
+        out.refReverbWetHint = inv * a.refReverbWetHint + t * b.refReverbWetHint;
+        out.refSectionLiftDb = inv * a.refSectionLiftDb + t * b.refSectionLiftDb;
+        return out;
+    }
 };
 
 // v43.0 / v44.0: Pre-decoded Reference Track audio buffer + Auto Loudest Chorus/Drop Loop points
@@ -206,6 +270,8 @@ public:
         {
             std::array<double, kNumFreqBands> bands {};
             std::array<double, kNumBands24> bands24 {};
+            std::array<double, 3> band3Width { 0.15, 0.50, 0.65 };
+            std::array<double, 3> band3CrestDb { 7.5, 7.5, 7.5 };
             double width = 0.0;
             double meanSqK = 0.0;
             double peak = 0.0;
@@ -303,6 +369,35 @@ public:
             for (int b24 = 0; b24 < kNumBands24; ++b24)
                 fs.bands24[static_cast<size_t>(b24)] /= frameTotal24;
 
+            // Compute 3-band stereo width (Low <200Hz, Mid 200-2kHz, High >2kHz) from L/R magnitude difference
+            const auto binOfHz = [&](double hz) {
+                return std::clamp(static_cast<int>(std::round(hz * kFftSize / sampleRate)), 1, kFftSize / 2 - 1);
+            };
+            const int b200 = binOfHz(200.0);
+            const int b2000 = binOfHz(2000.0);
+            const int ranges[3][2] = { { 1, b200 }, { b200, b2000 }, { b2000, kFftSize / 2 } };
+            for (int rb = 0; rb < 3; ++rb)
+            {
+                double diffSq = 0.0, sumSq = 1e-12;
+                double bandMeanPow = 0.0, bandPeakPow = 0.0;
+                const int binCount = std::max(1, ranges[rb][1] - ranges[rb][0]);
+                for (int bin = ranges[rb][0]; bin < ranges[rb][1]; ++bin)
+                {
+                    const double mL = fftBufL[static_cast<size_t>(bin)];
+                    const double mR = fftBufR[static_cast<size_t>(bin)];
+                    const double d = mL - mR;
+                    const double s = mL + mR;
+                    diffSq += d * d;
+                    sumSq += s * s;
+                    const double p = 0.5 * (mL * mL + mR * mR);
+                    bandMeanPow += p;
+                    bandPeakPow = std::max(bandPeakPow, p);
+                }
+                fs.band3Width[static_cast<size_t>(rb)] = std::clamp(std::sqrt(diffSq / sumSq) * 1.4, 0.0, 1.0);
+                bandMeanPow = std::max(1e-12, bandMeanPow / static_cast<double>(binCount));
+                fs.band3CrestDb[static_cast<size_t>(rb)] = std::clamp(10.0 * std::log10(std::max(1.0, bandPeakPow / bandMeanPow)), 3.5, 16.0);
+            }
+
             frames.push_back(fs);
         }
 
@@ -318,6 +413,8 @@ public:
 
         std::array<double, kNumFreqBands> accumBands {};
         std::array<double, kNumBands24> accumBands24 {};
+        std::array<double, 3> accumBand3Width {};
+        std::array<double, 3> accumBand3Crest {};
         double accumWidth = 0.0, accumK = 0.0, accumPeak = 0.0;
         int gatedCount = 0;
         for (const auto& f : frames)
@@ -328,6 +425,11 @@ public:
                 accumBands[static_cast<size_t>(b)] += f.bands[static_cast<size_t>(b)];
             for (int b24 = 0; b24 < kNumBands24; ++b24)
                 accumBands24[static_cast<size_t>(b24)] += f.bands24[static_cast<size_t>(b24)];
+            for (int rb = 0; rb < 3; ++rb)
+            {
+                accumBand3Width[static_cast<size_t>(rb)] += f.band3Width[static_cast<size_t>(rb)];
+                accumBand3Crest[static_cast<size_t>(rb)] += f.band3CrestDb[static_cast<size_t>(rb)];
+            }
             accumWidth += f.width;
             accumK += f.meanSqK;
             accumPeak += f.peak;
@@ -341,6 +443,11 @@ public:
                     accumBands[static_cast<size_t>(b)] += f.bands[static_cast<size_t>(b)];
                 for (int b24 = 0; b24 < kNumBands24; ++b24)
                     accumBands24[static_cast<size_t>(b24)] += f.bands24[static_cast<size_t>(b24)];
+                for (int rb = 0; rb < 3; ++rb)
+                {
+                    accumBand3Width[static_cast<size_t>(rb)] += f.band3Width[static_cast<size_t>(rb)];
+                    accumBand3Crest[static_cast<size_t>(rb)] += f.band3CrestDb[static_cast<size_t>(rb)];
+                }
                 accumWidth += f.width;
                 accumK += f.meanSqK;
                 accumPeak += f.peak;
@@ -367,12 +474,90 @@ public:
             profile.bands24[static_cast<size_t>(b24)] = static_cast<float>(profile.bands24[static_cast<size_t>(b24)] / sum24);
 
         profile.avgStereoWidth = static_cast<float>(accumWidth / gatedCount);
+        for (int rb = 0; rb < 3; ++rb)
+        {
+            profile.band3Width[static_cast<size_t>(rb)] = static_cast<float>(accumBand3Width[static_cast<size_t>(rb)] / gatedCount);
+            profile.band3Plr[static_cast<size_t>(rb)] = std::clamp(static_cast<float>(accumBand3Crest[static_cast<size_t>(rb)] / gatedCount), 3.5f, 16.0f);
+        }
         const double avgK = std::max(1e-10, accumK / gatedCount);
         const double avgPeak = std::max(std::sqrt(avgK), accumPeak / gatedCount);
         profile.estimatedLufs = std::clamp(static_cast<float>(-0.691 + 10.0 * std::log10(avgK)), -20.0f, -4.5f);
         profile.estimatedPlr  = std::clamp(static_cast<float>(20.0 * std::log10(avgPeak / std::sqrt(avgK))), 3.5f, 16.0f);
+
+        // Section-aware breakdown/verse sub-profile from quieter active frames
+        const double breakdownFloorK = meanKAll * 0.015;
+        std::array<double, kNumBands24> brkAccum24 {};
+        double brkWidth = 0.0;
+        int brkCount = 0;
+        for (const auto& f : frames)
+        {
+            if (f.meanSqK >= breakdownFloorK && f.meanSqK < relGateK)
+            {
+                for (int b24 = 0; b24 < kNumBands24; ++b24)
+                    brkAccum24[static_cast<size_t>(b24)] += f.bands24[static_cast<size_t>(b24)];
+                brkWidth += f.width;
+                ++brkCount;
+            }
+        }
+        if (brkCount >= 3)
+        {
+            double brkSum24 = 1e-12;
+            for (int b24 = 0; b24 < kNumBands24; ++b24)
+            {
+                profile.breakdownBands24[static_cast<size_t>(b24)] = static_cast<float>(brkAccum24[static_cast<size_t>(b24)] / brkCount);
+                brkSum24 += profile.breakdownBands24[static_cast<size_t>(b24)];
+            }
+            for (int b24 = 0; b24 < kNumBands24; ++b24)
+                profile.breakdownBands24[static_cast<size_t>(b24)] = static_cast<float>(profile.breakdownBands24[static_cast<size_t>(b24)] / brkSum24);
+            profile.breakdownStereoWidth = static_cast<float>(brkWidth / brkCount);
+            profile.hasBreakdownProfile = true;
+            profile.refSectionLiftDb = std::clamp(std::abs(profile.estimatedLufs - (-14.0f)) * 0.45f + 2.0f, 1.0f, 8.0f);
+        }
+
+        // v72.0 AI Reference Room & Reverb-Space Estimator
+        // Estimates apparent acoustic decay & spatial wetness from Side-width and mid/high crest smoothness
+        {
+            const float midHighWidth = 0.5f * (profile.band3Width[1] + profile.band3Width[2]);
+            const float smoothFactor = std::clamp((11.5f - profile.band3Plr[1]) / 6.0f, 0.0f, 1.0f);
+            profile.hasRoomProfile = true;
+            profile.refReverbWetHint = std::clamp(0.06f + midHighWidth * 0.22f + smoothFactor * 0.10f, 0.05f, 0.38f);
+            profile.refReverbDecayMs = std::clamp(450.0f + midHighWidth * 900.0f + smoothFactor * 650.0f, 350.0f, 2200.0f);
+            profile.refReverbPreDelayMs = std::clamp(10.0f + (profile.band3Plr[1] - 5.0f) * 2.2f, 8.0f, 38.0f);
+        }
+
         profile.valid = true;
         return profile;
+    }
+
+    /** Extracts reference stem-group loudness ratios (Vocal/Instr, Bass/Drums) from separated 4-stem buffers. */
+    static void populateStemBalance(ReferenceProfile& profile,
+                                    const juce::AudioBuffer<float>& drums,
+                                    const juce::AudioBuffer<float>& bass,
+                                    const juce::AudioBuffer<float>& vocals,
+                                    const juce::AudioBuffer<float>& other) noexcept
+    {
+        auto rmsPower = [](const juce::AudioBuffer<float>& b) noexcept -> double {
+            const int n = b.getNumSamples();
+            const int chs = b.getNumChannels();
+            if (n <= 0 || chs <= 0) return 0.0;
+            double sum = 0.0;
+            for (int c = 0; c < chs; ++c)
+            {
+                const float* p = b.getReadPointer(c);
+                for (int i = 0; i < n; ++i)
+                    sum += static_cast<double>(p[i]) * static_cast<double>(p[i]);
+            }
+            return sum / static_cast<double>(n * chs);
+        };
+        const double pDrums = std::max(1.0e-10, rmsPower(drums));
+        const double pBass  = std::max(1.0e-10, rmsPower(bass));
+        const double pVox   = std::max(1.0e-10, rmsPower(vocals));
+        const double pOther = std::max(1.0e-10, rmsPower(other));
+        const double pInstr = std::max(1.0e-10, pDrums + pBass + pOther);
+
+        profile.refVocalVsInstrDb = std::clamp(static_cast<float>(10.0 * std::log10(pVox / pInstr)), -14.0f, 6.0f);
+        profile.refBassVsDrumsDb  = std::clamp(static_cast<float>(10.0 * std::log10(pBass / pDrums)), -10.0f, 8.0f);
+        profile.hasStemBalance = true;
     }
 };
 

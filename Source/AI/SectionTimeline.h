@@ -95,6 +95,7 @@ struct SectionTimelineEntry
     double startPpq = 0.0;
     double endPpq = 0.0;
     int32_t scene = 0;
+    float lufsOffsetDb = 0.0f; // [-6.0 .. +3.0 LU] per-section loudness offset
 };
 
 struct SectionTimeline

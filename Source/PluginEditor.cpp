@@ -2,162 +2,16 @@
 #include "ActionMenuSearch.h"
 #include "AI/MatchedRenderExport.h"
 #include "AI/PassageMatcher.h"
+#include "UI/BatchStemInspectorDialog.h"
+#include "UI/DiagnosticExporter.h"
+#include "UI/EditorTheme.h"
+#include "UI/HeatmapGrOverlay.h"
+#include "UI/OnboardingOverlay.h"
 #include "BinaryData.h"
 #include <charconv>
 #include <cmath>
 
-namespace
-{
-bool parseFiniteNumber(const juce::String& text, float& value)
-{
-    auto str = text.trim().toStdString();
-    if (!str.empty() && str.front() == '+')
-        str.erase(str.begin());
-    if (str.empty())
-        return false;
-    const auto parsed = std::from_chars(str.data(), str.data() + str.size(), value);
-    return parsed.ec == std::errc{} && parsed.ptr == str.data() + str.size() && std::isfinite(value);
-}
-
-const juce::Colour kBgDark       = juce::Colour(0xFF090C10);
-const juce::Colour kPanelBg      = juce::Colour(0xFF131820);
-juce::Colour kPanelBorder  = juce::Colour(0xFF303947);
-const std::array<juce::Colour, 6> kAccentPalette {
-    juce::Colour(0xFF60CDFF), juce::Colour(0xFF22D3EE), juce::Colour(0xFF34D399),
-    juce::Colour(0xFFA78BFA), juce::Colour(0xFFFBBF24), juce::Colour(0xFFFB7185)
-};
-const std::array<const char*, 6> kAccentNames {
-    "Sky Blue", "Aero Cyan", "Emerald", "Violet", "Amber", "Rose"
-};
-juce::Colour kAccentCyan = kAccentPalette[0];
-const juce::Colour kAccentViolet = juce::Colour(0xFFA855F7);
-const juce::Colour kAccentRose   = juce::Colour(0xFFF43F5E);
-const juce::Colour kAccentGreen  = juce::Colour(0xFF10B981);
-const juce::Colour kWarnAmber    = juce::Colour(0xFFF59E0B);
-const juce::Colour kTextPrimary  = juce::Colour(0xFFF4F7FA);
-juce::Colour kTextMuted    = juce::Colour(0xFFAEB8C4);
-int gGlassStyle = 0;
-int gGlassOpacityPercent = 62;
-int gAccentIndex = 0;
-bool gHighContrast = false;
-
-void updateContrastPalette()
-{
-    kPanelBorder = juce::Colour(gHighContrast ? 0xFFB8C6D8 : 0xFF303947);
-    kTextMuted = juce::Colour(gHighContrast ? 0xFFF4F7FA : 0xFFAEB8C4);
-}
-
-void replaceMutedTextColour(juce::Component& component, juce::Colour previous)
-{
-    if (auto* label = dynamic_cast<juce::Label*>(&component))
-        if (label->isColourSpecified(juce::Label::textColourId)
-            && label->findColour(juce::Label::textColourId) == previous)
-            label->setColour(juce::Label::textColourId, kTextMuted);
-    if (auto* button = dynamic_cast<juce::TextButton*>(&component))
-        for (auto id : { juce::TextButton::textColourOffId, juce::TextButton::textColourOnId })
-            if (button->isColourSpecified(id) && button->findColour(id) == previous)
-                button->setColour(id, kTextMuted);
-    for (auto* child : component.getChildren())
-        replaceMutedTextColour(*child, previous);
-}
-
-juce::File appearanceSettingsFile()
-{
-    const auto localAppData = juce::SystemStats::getEnvironmentVariable("LOCALAPPDATA", {});
-    const auto settingsRoot = localAppData.isNotEmpty()
-        ? juce::File(localAppData)
-        : juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory);
-    return settingsRoot
-        .getChildFile("Grouvya")
-        .getChildFile("SmartassVST")
-        .getChildFile("settings.ini");
-}
-
-void loadAppearanceSettings()
-{
-    const auto file = appearanceSettingsFile();
-    if (!file.existsAsFile())
-        return;
-
-    for (const auto& line : juce::StringArray::fromLines(file.loadFileAsString()))
-    {
-        const int separator = line.indexOfChar('=');
-        if (separator <= 0)
-            continue;
-        const auto key = line.substring(0, separator).trim();
-        const int value = line.substring(separator + 1).trim().getIntValue();
-        if (key == "GlassStyle")
-            gGlassStyle = std::clamp(value, 0, 2);
-        else if (key == "GlassOpacity")
-            gGlassOpacityPercent = std::clamp(value, 45, 100);
-        else if (key == "AccentKey")
-            gAccentIndex = std::clamp(value, 0, static_cast<int>(kAccentPalette.size()) - 1);
-        else if (key == "HighContrast")
-            gHighContrast = value != 0;
-    }
-    kAccentCyan = kAccentPalette[static_cast<size_t>(gAccentIndex)];
-    updateContrastPalette();
-}
-
-bool saveAppearanceSettings()
-{
-    const auto file = appearanceSettingsFile();
-    const auto directory = file.getParentDirectory();
-    if (!directory.exists() && !directory.createDirectory().wasOk())
-        return false;
-
-    return file.replaceWithText(
-        "GlassStyle=" + juce::String(gGlassStyle) + "\n"
-        + "GlassOpacity=" + juce::String(gGlassOpacityPercent) + "\n"
-        + "AccentKey=" + juce::String(gAccentIndex) + "\n"
-        + "HighContrast=" + juce::String(gHighContrast ? 1 : 0) + "\n");
-}
-
-juce::String formatPanText(float pan)
-{
-    const int pct = static_cast<int>(std::round(std::abs(pan) * 100.0f));
-    if (pct <= 1)
-        return "C";
-    return (pan < 0.0f ? "L" : "R") + juce::String(pct);
-}
-
-juce::Colour sectionColour(aiautopan::MixSection s)
-{
-    switch (s)
-    {
-        case aiautopan::MixSection::Drop:      return kAccentRose;
-        case aiautopan::MixSection::Buildup:   return kWarnAmber;
-        case aiautopan::MixSection::Breakdown: return kAccentViolet;
-        default:                               return kTextMuted;
-    }
-}
-
-void drawGlassCard(juce::Graphics& g, juce::Rectangle<float> bounds, float radius)
-{
-    if (gHighContrast)
-    {
-        g.setColour(juce::Colour(0xFF090C10));
-        g.fillRoundedRectangle(bounds, radius);
-        g.setColour(kPanelBorder);
-        g.drawRoundedRectangle(bounds.reduced(0.7f), radius, 1.5f);
-        return;
-    }
-    const float opacity = gGlassStyle == 2 ? 1.0f : static_cast<float>(gGlassOpacityPercent) / 100.0f;
-    const auto top = gGlassStyle == 1 ? juce::Colour(0xFF202731) : juce::Colour(0xFF1A2028);
-    const auto bottom = gGlassStyle == 2 ? juce::Colour(0xFF10151B) : juce::Colour(0xFF11171E);
-    juce::ColourGradient fill(top.withAlpha(opacity), bounds.getX(), bounds.getY(),
-                              bottom.withAlpha(opacity), bounds.getX(), bounds.getBottom(), false);
-    g.setColour(juce::Colours::black.withAlpha(0.22f));
-    g.fillRoundedRectangle(bounds.translated(0.0f, 2.0f), radius);
-    g.setGradientFill(fill);
-    g.fillRoundedRectangle(bounds, radius);
-    g.setColour(juce::Colours::white.withAlpha(gGlassStyle == 0 ? 0.12f : 0.035f));
-    g.drawRoundedRectangle(bounds.reduced(0.7f), radius, 1.0f);
-    g.setColour(kAccentCyan.withAlpha(gGlassStyle == 0 ? 0.24f : 0.12f));
-    g.drawLine(bounds.getX() + radius, bounds.getY() + 1.0f,
-               bounds.getRight() - radius, bounds.getY() + 1.0f, 1.0f);
-}
-} // namespace
+using namespace aiautopan::ui::theme;
 
 // ============================================================================
 // StudioLookAndFeel
@@ -173,8 +27,8 @@ StudioLookAndFeel::StudioLookAndFeel()
     setColour(juce::PopupMenu::textColourId, kTextPrimary);
     setColour(juce::PopupMenu::highlightedBackgroundColourId, kAccentViolet.withAlpha(0.32f));
     setColour(juce::Slider::textBoxTextColourId, kTextPrimary);
-    setColour(juce::Slider::textBoxBackgroundColourId, juce::Colour(0xFF0E1318));
-    setColour(juce::Slider::textBoxOutlineColourId, kPanelBorder.withAlpha(0.75f));
+    setColour(juce::Slider::textBoxBackgroundColourId, juce::Colour(0xFF0B1016));
+    setColour(juce::Slider::textBoxOutlineColourId, juce::Colours::transparentBlack);
     setColour(juce::ToggleButton::textColourId, kTextPrimary);
     setColour(juce::ToggleButton::tickColourId, kAccentCyan);
     setColour(juce::TextButton::textColourOffId, kTextPrimary);
@@ -223,14 +77,25 @@ void StudioLookAndFeel::drawRotarySlider(juce::Graphics& g,
                                           : rotaryStartAngle;
     valArc.addCentredArc(centre.x, centre.y, radius - 2.5f, radius - 2.5f,
                          0.0f, std::min(startArcAngle, angle), std::max(startArcAngle, angle), true);
-    g.setColour(kAccentCyan.interpolatedWith(kAccentViolet, sliderPosProportional * 0.48f));
+    const auto arcCol = kAccentCyan.interpolatedWith(kAccentViolet, sliderPosProportional * 0.48f);
+    g.setColour(arcCol.withAlpha(0.16f));
+    g.strokePath(valArc, juce::PathStrokeType(6.8f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    g.setColour(arcCol);
     g.strokePath(valArc, juce::PathStrokeType(3.5f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
 
+    const float tipR = radius - 2.5f;
+    const float tipX = centre.x + std::sin(angle) * tipR;
+    const float tipY = centre.y - std::cos(angle) * tipR;
+    g.setColour(juce::Colours::white.withAlpha(0.90f));
+    g.fillEllipse(tipX - 2.2f, tipY - 2.2f, 4.4f, 4.4f);
+
     const float innerR = radius * 0.70f;
-    juce::ColourGradient grad(juce::Colour(0xFF2A323C), centre.x, centre.y - innerR,
-                              juce::Colour(0xFF11161C), centre.x, centre.y + innerR, false);
+    juce::ColourGradient grad(juce::Colour(0xFF2E3743), centre.x, centre.y - innerR,
+                              juce::Colour(0xFF10151B), centre.x, centre.y + innerR, false);
     g.setGradientFill(grad);
     g.fillEllipse(centre.x - innerR, centre.y - innerR, innerR * 2.0f, innerR * 2.0f);
+    g.setColour(juce::Colours::white.withAlpha(0.10f));
+    g.drawEllipse(centre.x - innerR + 1.0f, centre.y - innerR + 1.0f, (innerR - 1.0f) * 2.0f, (innerR - 1.0f) * 2.0f, 1.0f);
     g.setColour(kPanelBorder);
     g.drawEllipse(centre.x - innerR, centre.y - innerR, innerR * 2.0f, innerR * 2.0f, 1.1f);
     if (slider.hasKeyboardFocus(false))
@@ -253,15 +118,32 @@ void StudioLookAndFeel::drawButtonBackground(juce::Graphics& g,
 {
     auto bounds = button.getLocalBounds().toFloat().reduced(0.5f);
     const bool isActive = button.getToggleState();
-    auto base = isActive ? kAccentCyan.withAlpha(0.30f)
-              : shouldDrawButtonAsDown ? kAccentViolet.darker(0.20f)
-              : shouldDrawButtonAsHighlighted ? kAccentCyan.withAlpha(0.24f)
-              : juce::Colour(0xFF171D24);
+    const auto txt = button.getButtonText();
+    const bool isPrimaryCta = txt.containsIgnoreCase("Analyze") || txt.containsIgnoreCase("Apply")
+                           || txt.containsIgnoreCase("Stop & Review");
+    if (isPrimaryCta && !shouldDrawButtonAsDown)
+    {
+        juce::ColourGradient ctaGrad(kAccentCyan.withAlpha(shouldDrawButtonAsHighlighted ? 0.38f : 0.26f),
+                                     bounds.getX(), bounds.getY(),
+                                     kAccentViolet.withAlpha(shouldDrawButtonAsHighlighted ? 0.26f : 0.16f),
+                                     bounds.getRight(), bounds.getBottom(), false);
+        g.setGradientFill(ctaGrad);
+        g.fillRoundedRectangle(bounds, 6.0f);
+        g.setColour(kAccentCyan.withAlpha(shouldDrawButtonAsHighlighted ? 0.95f : 0.72f));
+        g.drawRoundedRectangle(bounds, 6.0f, 1.3f);
+    }
+    else
+    {
+        auto base = isActive ? kAccentCyan.withAlpha(0.30f)
+                  : shouldDrawButtonAsDown ? kAccentViolet.darker(0.20f)
+                  : shouldDrawButtonAsHighlighted ? kAccentCyan.withAlpha(0.24f)
+                  : juce::Colour(0xFF171D24);
 
-    g.setColour(base);
-    g.fillRoundedRectangle(bounds, 6.0f);
-    g.setColour(isActive ? kAccentCyan : (shouldDrawButtonAsHighlighted ? kAccentCyan.withAlpha(0.9f) : kPanelBorder.brighter(0.25f)));
-    g.drawRoundedRectangle(bounds, 6.0f, isActive ? 1.5f : 1.1f);
+        g.setColour(base);
+        g.fillRoundedRectangle(bounds, 6.0f);
+        g.setColour(isActive ? kAccentCyan : (shouldDrawButtonAsHighlighted ? kAccentCyan.withAlpha(0.9f) : kPanelBorder.brighter(0.25f)));
+        g.drawRoundedRectangle(bounds, 6.0f, isActive ? 1.5f : 1.1f);
+    }
     if (button.hasKeyboardFocus(false))
     {
         g.setColour(kTextPrimary);
@@ -316,6 +198,57 @@ juce::Font StudioLookAndFeel::getTextButtonFont(juce::TextButton&, int buttonHei
 juce::Font StudioLookAndFeel::getComboBoxFont(juce::ComboBox&)
 {
     return juce::Font(juce::FontOptions(12.0f, juce::Font::plain));
+}
+
+void StudioLookAndFeel::drawComboBox(juce::Graphics& g, int width, int height, bool isButtonDown,
+                                     int buttonX, int /*buttonY*/, int buttonW, int /*buttonH*/,
+                                     juce::ComboBox& box)
+{
+    auto bounds = juce::Rectangle<float>(0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height)).reduced(0.5f);
+    const bool focused = box.hasKeyboardFocus(false);
+    juce::ColourGradient bg(juce::Colour(0xFF1A212B), bounds.getX(), bounds.getY(),
+                            juce::Colour(0xFF12171E), bounds.getX(), bounds.getBottom(), false);
+    g.setGradientFill(bg);
+    g.fillRoundedRectangle(bounds, 6.0f);
+    g.setColour(juce::Colours::white.withAlpha(0.08f));
+    g.drawLine(bounds.getX() + 6.0f, bounds.getY() + 1.0f, bounds.getRight() - 6.0f, bounds.getY() + 1.0f, 1.0f);
+    g.setColour(focused || isButtonDown ? kAccentCyan.withAlpha(0.85f) : kPanelBorder.brighter(0.20f));
+    g.drawRoundedRectangle(bounds, 6.0f, focused ? 1.4f : 1.0f);
+
+    const float cx = static_cast<float>(buttonX) + static_cast<float>(buttonW) * 0.5f;
+    const float cy = bounds.getCentreY();
+    juce::Path chevron;
+    chevron.startNewSubPath(cx - 4.0f, cy - 1.8f);
+    chevron.lineTo(cx, cy + 2.2f);
+    chevron.lineTo(cx + 4.0f, cy - 1.8f);
+    g.setColour(kTextMuted);
+    g.strokePath(chevron, juce::PathStrokeType(1.5f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+}
+
+void StudioLookAndFeel::drawPopupMenuItem(juce::Graphics& g, const juce::Rectangle<int>& area,
+                                          bool isSeparator, bool isActive, bool isHighlighted,
+                                          bool isTicked, bool hasSubMenu,
+                                          const juce::String& text, const juce::String& shortcutKeyText,
+                                          const juce::Drawable* icon, const juce::Colour* textColour)
+{
+    if (isSeparator)
+    {
+        auto r = area.reduced(8, 0).toFloat();
+        g.setColour(kPanelBorder.withAlpha(0.55f));
+        g.drawLine(r.getX(), r.getCentreY(), r.getRight(), r.getCentreY(), 1.0f);
+        return;
+    }
+
+    auto r = area.reduced(4, 1).toFloat();
+    if (isHighlighted && isActive)
+    {
+        g.setColour(kAccentCyan.withAlpha(0.22f));
+        g.fillRoundedRectangle(r, 5.0f);
+        g.setColour(kAccentCyan.withAlpha(0.55f));
+        g.drawRoundedRectangle(r, 5.0f, 0.9f);
+    }
+    juce::LookAndFeel_V4::drawPopupMenuItem(g, area, false, isActive, false, isTicked, hasSubMenu,
+                                            text, shortcutKeyText, icon, textColour);
 }
 
 // ============================================================================
@@ -445,11 +378,13 @@ void StereoRadarComponent::paint(juce::Graphics& g)
 {
     auto bounds = getLocalBounds().toFloat();
 
-    g.setColour(kPanelBg);
-    g.fillRoundedRectangle(bounds, 10.0f);
+    drawGlassCard(g, bounds, 10.0f);
     const bool monWarn = snapshot.monoCheckActive || (snapshot.monitorModeIdx > 0);
-    g.setColour(monWarn ? kWarnAmber : (snapshot.masterBusMode ? kAccentCyan : kPanelBorder));
-    g.drawRoundedRectangle(bounds.reduced(0.5f), 10.0f, (monWarn || snapshot.masterBusMode) ? 1.8f : 1.0f);
+    if (monWarn || snapshot.masterBusMode)
+    {
+        g.setColour(monWarn ? kWarnAmber : kAccentCyan);
+        g.drawRoundedRectangle(bounds.reduced(0.5f), 10.0f, 1.8f);
+    }
 
     // Top-left Live Arrangement Section Pill (DROP / BUILDUP / BREAKDOWN)
     auto displayedSection = snapshot.detectedSection;
@@ -564,6 +499,15 @@ void StereoRadarComponent::paint(juce::Graphics& g)
         return;
 
     const float subR = maxR * 0.28f;
+    juce::ColourGradient domeVignette(kAccentCyan.withAlpha(0.06f), cx, cy - maxR * 0.25f,
+                                      juce::Colours::transparentBlack, cx, cy - maxR, true);
+    juce::Path domePie;
+    domePie.addPieSegment(cx - maxR, cy - maxR, maxR * 2.0f, maxR * 2.0f,
+                          -juce::MathConstants<float>::halfPi,
+                           juce::MathConstants<float>::halfPi, 0.0f);
+    g.setGradientFill(domeVignette);
+    g.fillPath(domePie);
+
     juce::Path subArc;
     subArc.addPieSegment(cx - subR, cy - subR, subR * 2.0f, subR * 2.0f,
                          -juce::MathConstants<float>::halfPi,
@@ -636,8 +580,10 @@ void StereoRadarComponent::paint(juce::Graphics& g)
                 scopePath.lineTo(px, py);
             }
         }
-        g.setColour(kAccentCyan.withAlpha(0.32f));
-        g.strokePath(scopePath, juce::PathStrokeType(1.6f));
+        g.setColour(kAccentCyan.withAlpha(0.11f));
+        g.strokePath(scopePath, juce::PathStrokeType(3.4f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        g.setColour(kAccentCyan.withAlpha(0.42f));
+        g.strokePath(scopePath, juce::PathStrokeType(1.4f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
     }
 
     auto trackToPoint = [&](float pan, float depth, float centroidNorm) -> juce::Point<float> {
@@ -671,6 +617,7 @@ void StereoRadarComponent::paint(juce::Graphics& g)
         }
     }
 
+    std::vector<juce::Rectangle<float>> placedLabels;
     for (const auto& t : tracks)
     {
         if (t.role == aiautopan::InstrumentRole::MasterBus)
@@ -708,20 +655,76 @@ void StereoRadarComponent::paint(juce::Graphics& g)
                           (baseR + 3.0f) * 2.0f, (baseR + 3.0f) * 2.0f, 2.0f);
         }
 
-        const juce::String label = juce::String(t.trackName).substring(0, 12) + " (" + formatPanText(t.currentPan) + ")";
-        auto lblRect = juce::Rectangle<float>(pt.x - 62.0f, pt.y + baseR + 3.0f, 124.0f, 17.0f);
-        g.setColour(kBgDark.withAlpha(0.78f));
+        const juce::String label = juce::String(t.trackName).substring(0, 16) + " (" + formatPanText(t.currentPan) + ")";
+        auto lblRect = juce::Rectangle<float>(pt.x - 69.0f, pt.y + baseR + 3.0f, 138.0f, 17.0f);
+        for (int attempt = 0; attempt < 4; ++attempt)
+        {
+            const bool overlaps = std::any_of(placedLabels.begin(), placedLabels.end(),
+                [&lblRect](const auto& prev) { return prev.intersects(lblRect); });
+            if (!overlaps)
+                break;
+            if (attempt == 0)
+                lblRect.setY(pt.y - baseR - 20.0f);
+            else
+                lblRect.translate(0.0f, (attempt % 2 == 1) ? -19.0f : 38.0f);
+        }
+        placedLabels.push_back(lblRect);
+        g.setColour(kBgDark.withAlpha(0.84f));
         g.fillRoundedRectangle(lblRect, 4.0f);
+        g.setColour(col.withAlpha(0.35f));
+        g.drawRoundedRectangle(lblRect, 4.0f, 0.8f);
         g.setFont(juce::FontOptions(isSelf ? 12.0f : 11.0f, isSelf ? juce::Font::bold : juce::Font::plain));
         g.setColour(isSelf ? kTextPrimary : kTextMuted);
         g.drawText(label, lblRect, juce::Justification::centred, true);
     }
 
+    if (snapshot.allTracks.size() <= 1 && snapshot.features.rmsDb < -55.0f && !snapshot.batchRenderActive)
+    {
+        aiautopan::ui::drawStageOnboardingHint(
+            g, area,
+            processor.wrapperType == juce::AudioProcessor::wrapperType_Standalone,
+            snapshot.masterBusMode,
+            kAccentCyan, kTextPrimary, kTextMuted);
+    }
+    else if (snapshot.allTracks.size() > 1 && area.getWidth() > 260.0f)
+    {
+        const bool dense = snapshot.arrangementDensity01 >= 0.60f;
+        const bool sparse = snapshot.arrangementActiveMidCount <= 2;
+        const juce::String densLabel = dense ? "DENSE" : (sparse ? "SPARSE" : "BALANCED");
+        const juce::Colour densCol = dense ? kWarnAmber : (sparse ? kAccentGreen : kAccentCyan);
+        juce::String densText = "DENSITY: " + densLabel + " (" + juce::String(snapshot.arrangementActiveMidCount) + " mid)";
+        if (snapshot.arrangementHpfLiftHz > 1.0f)
+            densText += " | HPF +" + juce::String(static_cast<int>(std::round(snapshot.arrangementHpfLiftHz))) + "Hz";
+        else if (std::abs(snapshot.arrangementWidthScale - 1.0f) > 0.02f)
+            densText += " | W x" + juce::String(snapshot.arrangementWidthScale, 2);
+        auto pill = juce::Rectangle<float>(area.getRight() - 214.0f, area.getY() + 8.0f, 204.0f, 20.0f);
+        g.setColour(kBgDark.withAlpha(0.84f));
+        g.fillRoundedRectangle(pill, 4.0f);
+        g.setColour(densCol.withAlpha(0.55f));
+        g.drawRoundedRectangle(pill, 4.0f, 1.0f);
+        g.setColour(densCol);
+        g.setFont(juce::FontOptions(9.5f, juce::Font::bold));
+        g.drawText(densText, pill.reduced(6.0f, 0.0f), juce::Justification::centred, true);
+    }
+
+    const juce::uint32 nowMs = juce::Time::getMillisecondCounter();
+    if (lastPeerMismatchCheckMs == 0 || (nowMs - lastPeerMismatchCheckMs) > 5000u)
+    {
+        lastPeerMismatchCheckMs = nowMs;
+        cachedPeerMismatchWarning = processor.getPeerVersionMismatchWarning();
+    }
+
     g.setFont(juce::FontOptions(12.0f, juce::Font::bold));
-    g.setColour((snapshot.codecAuditionMode != 0 || snapshot.listenRefActive || snapshot.deltaListenActive || snapshot.monoCheckActive || snapshot.aiBypassActive) ? kWarnAmber : kTextPrimary);
-    const juce::String statusBanner = snapshot.codecAuditionMode != 0
+    const bool hasWarn = cachedPeerMismatchWarning.isNotEmpty()
+        || snapshot.codecAuditionMode != 0 || snapshot.listenRefActive
+        || snapshot.deltaListenActive || snapshot.monoCheckActive || snapshot.aiBypassActive;
+    g.setColour(hasWarn ? kWarnAmber : kTextPrimary);
+    const juce::String statusBanner = cachedPeerMismatchWarning.isNotEmpty()
+        ? ("   [" + cachedPeerMismatchWarning + "]")
+        : snapshot.codecAuditionMode != 0
         ? (snapshot.codecAuditionMode == 1 ? "   [CODEC ORIGINAL - LIVE OUTPUT REPLACED]"
-                                           : "   [VORBIS PREVIEW - LIVE OUTPUT REPLACED]")
+                                           : (snapshot.codecAuditionMode == 3 ? "   [CODEC DELTA (ORIG - ENC) - LIVE OUTPUT REPLACED]"
+                                                                              : "   [VORBIS PREVIEW - LIVE OUTPUT REPLACED]"))
         : snapshot.listenRefActive
         ? juce::String::fromUTF8("   [AUDITIONING REFERENCE A/B \xE2\x80\x94 LOUDNESS MATCHED]")
         : snapshot.deltaListenActive
@@ -760,7 +763,7 @@ AIAutoPanAudioProcessorEditor::AIAutoPanAudioProcessorEditor(AIAutoPanAudioProce
     const auto previousMuted = kTextMuted;
     loadAppearanceSettings();
     studioLnf.setColour(juce::ComboBox::outlineColourId, kPanelBorder);
-    studioLnf.setColour(juce::Slider::textBoxOutlineColourId, kPanelBorder);
+    studioLnf.setColour(juce::Slider::textBoxOutlineColourId, juce::Colours::transparentBlack);
     setLookAndFeel(&studioLnf);
     brandIcon = juce::ImageCache::getFromMemory(BinaryData::SmartassVST_Icon_png, BinaryData::SmartassVST_Icon_pngSize);
     setSize(1320, 840);
@@ -983,6 +986,98 @@ AIAutoPanAudioProcessorEditor::AIAutoPanAudioProcessorEditor(AIAutoPanAudioProce
     };
     addAndMakeVisible(deltaButton);
 
+    verifyRenderQuickBtn.onClick = [this]() { openRenderedAudioVerificationChooser(); };
+    verifyRenderQuickBtn.setTooltip("Analyze a completed WAV/FLAC/MP3 bounce for LUFS, true peak, and mono compatibility.");
+    addAndMakeVisible(verifyRenderQuickBtn);
+
+    compareRenderQuickBtn.onClick = [this]() { openRenderedAudioComparisonChooser(false); };
+    compareRenderQuickBtn.setTooltip("Compare Before vs After renders with loudness-matched deltas and exportable matched WAVs.");
+    addAndMakeVisible(compareRenderQuickBtn);
+
+    revertProposalQuickBtn.onClick = [this]() { confirmProposalHistory(false); };
+    revertProposalQuickBtn.setTooltip("Undo the last applied whole-song track proposal across linked instances.");
+    revertProposalQuickBtn.setColour(juce::TextButton::textColourOffId, kWarnAmber);
+    addChildComponent(revertProposalQuickBtn);
+
+    aiPromptQuickBtn.onClick = [this]() {
+        juce::Component::SafePointer<AIAutoPanAudioProcessorEditor> safeThis(this);
+        auto* aw = new juce::AlertWindow("AI Mix Prompt",
+            "Describe the mix adjustment (e.g. \"make the vocal cut through the drop\", \"tighten the 808 mud\", \"wider synths, warmer master\"):",
+            juce::MessageBoxIconType::NoIcon);
+        const auto history = audioProcessor.getRecentNaturalLanguagePrompts();
+        if (!history.empty())
+        {
+            juce::StringArray items;
+            items.add("Recent prompts...");
+            for (const auto& h : history)
+                items.add(h);
+            aw->addComboBox("history", items, "Quick history:");
+            if (auto* cb = aw->getComboBoxComponent("history"))
+            {
+                cb->onChange = [aw, cb]() {
+                    const int idx = cb->getSelectedItemIndex();
+                    if (idx > 0)
+                        if (auto* ed = aw->getTextEditor("prompt"))
+                            ed->setText(cb->getText(), false);
+                };
+            }
+        }
+        aw->addTextEditor("prompt", "", "Mix instruction:");
+        aw->addButton("Apply", 1, juce::KeyPress(juce::KeyPress::returnKey));
+        if (audioProcessor.canUndoLastNaturalLanguagePrompt())
+            aw->addButton("Undo Last", 2);
+        aw->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
+        aw->enterModalState(true, juce::ModalCallbackFunction::create([safeThis, aw](int res) {
+            std::unique_ptr<juce::AlertWindow> cleanup(aw);
+            if (safeThis == nullptr || res == 0)
+                return;
+            if (res == 2)
+            {
+                const bool undone = safeThis->audioProcessor.undoLastNaturalLanguagePrompt();
+                juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::InfoIcon,
+                    "AI Mix Prompt", undone ? "Reverted the last AI Mix Prompt adjustments."
+                                              : "Nothing to undo.");
+                return;
+            }
+            const auto text = aw->getTextEditorContents("prompt").trim();
+            const auto parsed = safeThis->audioProcessor.applyNaturalLanguageMixPrompt(text);
+            juce::String msg;
+            if (!parsed.matchedAny)
+                msg = "No matching mix directives found for: \"" + text + "\".";
+            else
+                for (const auto& r : parsed.reasons)
+                    msg << "- " << juce::String::fromUTF8(r.c_str()) << "\n";
+            juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::InfoIcon,
+                "AI Mix Prompt", msg.isEmpty() ? juce::String("Applied mix prompt adjustments.") : msg);
+        }), true);
+    };
+    aiPromptQuickBtn.setTooltip("Steer mix intent, unmasking, width, and warmth with a plain-English instruction.");
+    addAndMakeVisible(aiPromptQuickBtn);
+
+    refineMasterQuickBtn.onClick = [this]() {
+        const auto plan = audioProcessor.getLiveMasterRefinePlan();
+        if (!plan.needed)
+        {
+            juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::InfoIcon,
+                "Refine Master Mix", "Master output is within target loudness, true-peak, and tonal balance bounds.");
+            return;
+        }
+        juce::Component::SafePointer<AIAutoPanAudioProcessorEditor> safeThis(this);
+        juce::String msg = "Recommended closed-loop refinements:\n";
+        for (const auto& r : plan.reasons)
+            msg << "- " << juce::String::fromUTF8(r.c_str()) << "\n";
+        juce::AlertWindow::showOkCancelBox(juce::MessageBoxIconType::QuestionIcon,
+            "Refine Master Mix", msg + "\nApply these refinements to the active master?",
+            "Apply Refinement", "Cancel", nullptr,
+            juce::ModalCallbackFunction::create([safeThis, plan](int res) {
+                if (res == 1 && safeThis != nullptr)
+                    safeThis->audioProcessor.applyLiveMasterRefinePlan(plan);
+            }));
+    };
+    refineMasterQuickBtn.setTooltip("Check live master telemetry and apply 1-click closed-loop refinements.");
+    refineMasterQuickBtn.setColour(juce::TextButton::textColourOffId, kWarnAmber);
+    addChildComponent(refineMasterQuickBtn);
+
     autoMixAbButton.onClick = [this]() {
         audioProcessor.toggleAutoMixAB();
     };
@@ -1046,7 +1141,9 @@ AIAutoPanAudioProcessorEditor::AIAutoPanAudioProcessorEditor(AIAutoPanAudioProce
 
     lufsTargetBox.addItemList({ "Club -7 LUFS", "SC -11 LUFS", "Stream -14 LUFS" }, 1);
     lufsTargetBox.addItem("Web Video -16 LUFS", static_cast<int>(aiautopan::LoudnessTarget::OnlineVideo) + 1);
-    lufsTargetBox.setTooltip("Delivery targets are starting points; confirm the destination's current specification. Web Video uses -16 LUFS and -1 dBTP.");
+    lufsTargetBox.addItem("Broadcast -23 LUFS", static_cast<int>(aiautopan::LoudnessTarget::Broadcast) + 1);
+    lufsTargetBox.addItem("Vinyl -9 LUFS", static_cast<int>(aiautopan::LoudnessTarget::VinylMaster) + 1);
+    lufsTargetBox.setTooltip("Delivery targets: Club (-7), SoundCloud (-11), Streaming (-14), Web Video (-16), Broadcast EBU R128 (-23), Vinyl Master (-9 LUFS, mono <120Hz).");
     addAndMakeVisible(lufsTargetBox);
     lufsTargetAttachment = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(
         audioProcessor.getAPVTS(), "lufsTarget", lufsTargetBox);
@@ -1253,6 +1350,7 @@ AIAutoPanAudioProcessorEditor::AIAutoPanAudioProcessorEditor(AIAutoPanAudioProce
 AIAutoPanAudioProcessorEditor::~AIAutoPanAudioProcessorEditor()
 {
     stopTimer();
+    juce::PopupMenu::dismissAllActiveMenus();
     audioProcessor.stopPendingMasterPreview();
     audioProcessor.stopCodecAudition();
     renderVerificationCancelFlag->store(true, std::memory_order_relaxed);
@@ -1334,10 +1432,13 @@ void AIAutoPanAudioProcessorEditor::openReferenceFileChooser()
         "*.wav;*.mp3;*.flac;*.aiff;*.aif");
 
     auto chooserFlags = juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles;
-    fileChooser->launchAsync(chooserFlags, [this](const juce::FileChooser& fc) {
+    juce::Component::SafePointer<AIAutoPanAudioProcessorEditor> safeThis(this);
+    fileChooser->launchAsync(chooserFlags, [safeThis](const juce::FileChooser& fc) {
+        if (safeThis == nullptr)
+            return;
         const auto file = fc.getResult();
         if (file.existsAsFile())
-            audioProcessor.loadReferenceTrack(file);
+            safeThis->audioProcessor.loadReferenceTrack(file);
     });
 }
 
@@ -1349,13 +1450,16 @@ void AIAutoPanAudioProcessorEditor::openSavePresetChooser()
         "*.aiautopan");
 
     auto chooserFlags = juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles;
-    fileChooser->launchAsync(chooserFlags, [this](const juce::FileChooser& fc) {
+    juce::Component::SafePointer<AIAutoPanAudioProcessorEditor> safeThis(this);
+    fileChooser->launchAsync(chooserFlags, [safeThis](const juce::FileChooser& fc) {
+        if (safeThis == nullptr)
+            return;
         auto file = fc.getResult();
         if (file != juce::File{})
         {
             if (!file.hasFileExtension(".aiautopan"))
                 file = file.withFileExtension(".aiautopan");
-            audioProcessor.savePresetToFile(file);
+            safeThis->audioProcessor.savePresetToFile(file);
         }
     });
 }
@@ -1368,10 +1472,13 @@ void AIAutoPanAudioProcessorEditor::openLoadPresetChooser()
         "*.aiautopan");
 
     auto chooserFlags = juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles;
-    fileChooser->launchAsync(chooserFlags, [this](const juce::FileChooser& fc) {
+    juce::Component::SafePointer<AIAutoPanAudioProcessorEditor> safeThis(this);
+    fileChooser->launchAsync(chooserFlags, [safeThis](const juce::FileChooser& fc) {
+        if (safeThis == nullptr)
+            return;
         const auto file = fc.getResult();
         if (file.existsAsFile())
-            audioProcessor.loadPresetFromFile(file);
+            safeThis->audioProcessor.loadPresetFromFile(file);
     });
 }
 
@@ -1383,13 +1490,16 @@ void AIAutoPanAudioProcessorEditor::openSaveGlobalMixChooser()
         "*.aiautopanmix");
 
     auto chooserFlags = juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles;
-    fileChooser->launchAsync(chooserFlags, [this](const juce::FileChooser& fc) {
+    juce::Component::SafePointer<AIAutoPanAudioProcessorEditor> safeThis(this);
+    fileChooser->launchAsync(chooserFlags, [safeThis](const juce::FileChooser& fc) {
+        if (safeThis == nullptr)
+            return;
         auto file = fc.getResult();
         if (file != juce::File{})
         {
             if (!file.hasFileExtension(".aiautopanmix"))
                 file = file.withFileExtension(".aiautopanmix");
-            audioProcessor.saveGlobalMixSnapshot(file);
+            safeThis->audioProcessor.saveGlobalMixSnapshot(file);
         }
     });
 }
@@ -1402,10 +1512,13 @@ void AIAutoPanAudioProcessorEditor::openLoadGlobalMixChooser()
         "*.aiautopanmix");
 
     auto chooserFlags = juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles;
-    fileChooser->launchAsync(chooserFlags, [this](const juce::FileChooser& fc) {
+    juce::Component::SafePointer<AIAutoPanAudioProcessorEditor> safeThis(this);
+    fileChooser->launchAsync(chooserFlags, [safeThis](const juce::FileChooser& fc) {
+        if (safeThis == nullptr)
+            return;
         const auto file = fc.getResult();
         if (file.existsAsFile())
-            audioProcessor.loadGlobalMixSnapshot(file);
+            safeThis->audioProcessor.loadGlobalMixSnapshot(file);
     });
 }
 
@@ -1527,6 +1640,18 @@ bool AIAutoPanAudioProcessorEditor::keyPressed(const juce::KeyPress& key)
             openActionSearch();
             return true;
         }
+        if (kc == 'b')
+        {
+            audioProcessor.toggleAutoMixAB();
+            return true;
+        }
+        if (kc >= '1' && kc <= '4')
+        {
+            const int slotIdx = kc - '1';
+            if (audioProcessor.getMixSnapshotSlotPopulated(slotIdx))
+                audioProcessor.recallMixSnapshotSlot(slotIdx);
+            return true;
+        }
     }
     if (key == juce::KeyPress::escapeKey)
     {
@@ -1548,6 +1673,55 @@ bool AIAutoPanAudioProcessorEditor::keyPressed(const juce::KeyPress& key)
         if (masterSummaryPage.isVisible())
         {
             setMasterSummaryPageVisible(false);
+            return true;
+        }
+    }
+
+    // Single-key mixing shortcuts (only when no text editor or modal overlay is active)
+    if (!mods.isAnyModifierKeyDown()
+        && dynamic_cast<juce::TextEditor*>(juce::Component::getCurrentlyFocusedComponent()) == nullptr
+        && !mixReviewOverlay.isVisible() && !presetBrowserOverlay.isVisible()
+        && !remoteMixerOverlay.isVisible() && !licenseOverlay.isVisible())
+    {
+        if (key == juce::KeyPress::spaceKey && cachedSnapshot.standaloneFileLoaded)
+        {
+            standalonePlayBtn.triggerClick();
+            return true;
+        }
+        const auto ch = std::tolower(static_cast<unsigned char>(key.getTextCharacter()));
+        if (ch == 'b')
+        {
+            if (auto* p = audioProcessor.getAPVTS().getParameter("bypass"))
+            {
+                const bool cur = audioProcessor.getAPVTS().getRawParameterValue("bypass")->load() > 0.5f;
+                p->beginChangeGesture();
+                p->setValueNotifyingHost(cur ? 0.0f : 1.0f);
+                p->endChangeGesture();
+            }
+            return true;
+        }
+        if (ch == 'm')
+        {
+            if (auto* p = audioProcessor.getAPVTS().getParameter("monoCheck"))
+            {
+                const bool cur = audioProcessor.getAPVTS().getRawParameterValue("monoCheck")->load() > 0.5f;
+                p->beginChangeGesture();
+                p->setValueNotifyingHost(cur ? 0.0f : 1.0f);
+                p->endChangeGesture();
+            }
+            return true;
+        }
+        if (!easyViewMode && ch >= '1' && ch <= '4')
+        {
+            setMasterSummaryPageVisible(false);
+            activeProTab = static_cast<int>(ch - '1');
+            resized();
+            repaint();
+            return true;
+        }
+        if (!easyViewMode && ch == '5' && cachedSnapshot.masterBusMode)
+        {
+            setMasterSummaryPageVisible(!masterSummaryPage.isVisible());
             return true;
         }
     }
@@ -1573,13 +1747,16 @@ void AIAutoPanAudioProcessorEditor::openBatchStemRenderChooser()
     auto chooserFlags = juce::FileBrowserComponent::openMode
                       | juce::FileBrowserComponent::canSelectFiles
                       | juce::FileBrowserComponent::canSelectMultipleItems;
-    fileChooser->launchAsync(chooserFlags, [this](const juce::FileChooser& fc) {
+    juce::Component::SafePointer<AIAutoPanAudioProcessorEditor> safeThis(this);
+    fileChooser->launchAsync(chooserFlags, [safeThis](const juce::FileChooser& fc) {
+        if (safeThis == nullptr)
+            return;
         std::vector<juce::File> chosen;
         for (const auto& f : fc.getResults())
             if (f.existsAsFile())
                 chosen.push_back(f);
         if (!chosen.empty())
-            runBatchStemRenderWithSaveDialog(std::move(chosen));
+            safeThis->runBatchStemRenderWithSaveDialog(std::move(chosen));
     });
 }
 
@@ -1591,14 +1768,17 @@ void AIAutoPanAudioProcessorEditor::openStandaloneSongChooser()
         "*.wav;*.flac;*.mp3;*.aiff;*.aif");
 
     auto chooserFlags = juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles;
-    fileChooser->launchAsync(chooserFlags, [this](const juce::FileChooser& fc) {
+    juce::Component::SafePointer<AIAutoPanAudioProcessorEditor> safeThis(this);
+    fileChooser->launchAsync(chooserFlags, [safeThis](const juce::FileChooser& fc) {
+        if (safeThis == nullptr)
+            return;
         const auto file = fc.getResult();
         if (file != juce::File())
         {
-            if (audioProcessor.loadStandaloneAudioFile(file))
+            if (safeThis->audioProcessor.loadStandaloneAudioFile(file))
             {
-                standaloneBarForced = true;
-                resized();
+                safeThis->standaloneBarForced = true;
+                safeThis->resized();
             }
             else
             {
@@ -1622,13 +1802,16 @@ void AIAutoPanAudioProcessorEditor::openMixReportSaveDialog()
         "*.md");
     const auto chooserFlags = juce::FileBrowserComponent::saveMode
                             | juce::FileBrowserComponent::canSelectFiles;
-    fileChooser->launchAsync(chooserFlags, [this](const juce::FileChooser& fc) {
+    juce::Component::SafePointer<AIAutoPanAudioProcessorEditor> safeThis(this);
+    fileChooser->launchAsync(chooserFlags, [safeThis](const juce::FileChooser& fc) {
+        if (safeThis == nullptr)
+            return;
         auto reportFile = fc.getResult();
         if (reportFile == juce::File{})
             return;
         if (!reportFile.hasFileExtension(".md"))
             reportFile = reportFile.withFileExtension(".md");
-        if (!audioProcessor.exportMixReportToFile(reportFile))
+        if (!safeThis->audioProcessor.exportMixReportToFile(reportFile))
         {
             juce::AlertWindow::showMessageBoxAsync(
                 juce::MessageBoxIconType::WarningIcon,
@@ -1656,24 +1839,27 @@ void AIAutoPanAudioProcessorEditor::openCodecAuditionChooser()
         juce::File::getSpecialLocation(juce::File::userMusicDirectory),
         "*.wav;*.aiff;*.aif;*.flac;*.mp3;*.ogg");
     const auto chooserFlags = juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles;
-    fileChooser->launchAsync(chooserFlags, [this](const juce::FileChooser& chooser) {
+    juce::Component::SafePointer<AIAutoPanAudioProcessorEditor> safeThis(this);
+    fileChooser->launchAsync(chooserFlags, [safeThis](const juce::FileChooser& chooser) {
+        if (safeThis == nullptr)
+            return;
         const auto file = chooser.getResult();
         if (!file.existsAsFile())
             return;
-        if (renderVerificationInProgress || audioProcessor.getCodecAuditionMode() != 0)
+        if (safeThis->renderVerificationInProgress || safeThis->audioProcessor.getCodecAuditionMode() != 0)
         {
             juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
                 "Codec Preview Unavailable", "Stop the codec preview and wait for any audio analysis to finish first.");
             return;
         }
-        const auto cancel = renderVerificationCancelFlag;
+        const auto cancel = safeThis->renderVerificationCancelFlag;
         cancel->store(false, std::memory_order_relaxed);
-        renderVerificationInProgress = true;
-        if (renderVerificationPool == nullptr)
-            renderVerificationPool = std::make_unique<juce::ThreadPool>(1);
-        juce::Component::SafePointer<AIAutoPanAudioProcessorEditor> safeThis(this);
-        renderVerificationPool->addJob([safeThis, cancel, file]() {
-            auto result = aiautopan::prepareCodecAudition(file, cancel.get());
+        safeThis->renderVerificationInProgress = true;
+        if (safeThis->renderVerificationPool == nullptr)
+            safeThis->renderVerificationPool = std::make_unique<juce::ThreadPool>(1);
+        const double hostRate = safeThis->audioProcessor.getSampleRate();
+        safeThis->renderVerificationPool->addJob([safeThis, cancel, file, hostRate]() {
+            auto result = aiautopan::prepareCodecAudition(file, cancel.get(), hostRate);
             if (cancel->load(std::memory_order_relaxed))
                 return;
             juce::MessageManager::callAsync([safeThis, result = std::move(result)]() mutable {
@@ -1688,8 +1874,9 @@ void AIAutoPanAudioProcessorEditor::openCodecAuditionChooser()
                     return;
                 }
                 const auto message = "Prepared \"" + result.data->fileName + "\""
-                    + (result.data->truncated ? " (first 30 seconds)." : ".")
-                    + "\nUse Codec Preview > Original or Vorbis to listen. The file's sample rate must match the host.";
+                    + (result.data->truncated ? " (first 30 seconds)" : "")
+                    + (result.data->resampled ? " [resampled to " + juce::String(static_cast<int>(std::llround(result.data->sampleRate))) + " Hz]." : ".")
+                    + "\nUse Codec Preview > Original or Vorbis to listen.";
                 if (!safeThis->audioProcessor.installCodecAudition(std::move(result.data)))
                 {
                     juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
@@ -1741,14 +1928,17 @@ void AIAutoPanAudioProcessorEditor::openRenderedAudioVerificationChooser()
         "*.wav;*.aiff;*.aif;*.flac;*.mp3");
     const auto chooserFlags = juce::FileBrowserComponent::openMode
                             | juce::FileBrowserComponent::canSelectFiles;
-    fileChooser->launchAsync(chooserFlags, [this](const juce::FileChooser& fc) {
+    juce::Component::SafePointer<AIAutoPanAudioProcessorEditor> safeThis(this);
+    fileChooser->launchAsync(chooserFlags, [safeThis](const juce::FileChooser& fc) {
+        if (safeThis == nullptr)
+            return;
         const auto file = fc.getResult();
         if (!file.existsAsFile())
             return;
 
-        const auto snapshot = audioProcessor.getUIStateSnapshot();
+        const auto snapshot = safeThis->audioProcessor.getUIStateSnapshot();
         const int targetIndex = std::clamp(
-            static_cast<int>(audioProcessor.getAPVTS().getRawParameterValue("lufsTarget")->load()),
+            static_cast<int>(safeThis->audioProcessor.getAPVTS().getRawParameterValue("lufsTarget")->load()),
             0, static_cast<int>(aiautopan::LoudnessTarget::Count) - 1);
         const float targetLufs = aiautopan::getLoudnessTargetLufs(
             static_cast<aiautopan::LoudnessTarget>(targetIndex));
@@ -1757,14 +1947,13 @@ void AIAutoPanAudioProcessorEditor::openRenderedAudioVerificationChooser()
             ? snapshot.autoMasterProfile.limiterCeilingDb
             : aiautopan::getLoudnessTargetTruePeakDbTp(
                 static_cast<aiautopan::LoudnessTarget>(targetIndex));
-        const auto cancelFlag = renderVerificationCancelFlag;
+        const auto cancelFlag = safeThis->renderVerificationCancelFlag;
         cancelFlag->store(false, std::memory_order_relaxed);
-        renderVerificationInProgress = true;
-        juce::Component::SafePointer<AIAutoPanAudioProcessorEditor> safeThis(this);
-        if (renderVerificationPool == nullptr)
-            renderVerificationPool = std::make_unique<juce::ThreadPool>(1);
+        safeThis->renderVerificationInProgress = true;
+        if (safeThis->renderVerificationPool == nullptr)
+            safeThis->renderVerificationPool = std::make_unique<juce::ThreadPool>(1);
 
-        renderVerificationPool->addJob([safeThis, cancelFlag, file, targetLufs,
+        safeThis->renderVerificationPool->addJob([safeThis, cancelFlag, file, targetLufs,
                                         hasPeakCeiling, peakCeilingDbTp]() {
             auto result = aiautopan::RenderVerificationAnalyzer::analyzeFile(
                 file, targetLufs, hasPeakCeiling, peakCeilingDbTp, cancelFlag.get());
@@ -2326,7 +2515,10 @@ void AIAutoPanAudioProcessorEditor::editSectionTimeline(const juce::String& init
     {
         const auto& section = timeline.sections[i];
         rows << juce::String(section.startPpq, 3) << ", " << juce::String(section.endPpq, 3)
-             << ", " << (section.scene == 0 ? "Drop" : section.scene == 1 ? "Breakdown" : "Buildup") << "\n";
+             << ", " << (section.scene == 0 ? "Drop" : section.scene == 1 ? "Breakdown" : "Buildup");
+        if (std::abs(section.lufsOffsetDb) > 0.05f)
+            rows << ", " << juce::String(section.lufsOffsetDb, 1);
+        rows << "\n";
     }
     if (useInitialText)
         rows = initialText;
@@ -2356,6 +2548,73 @@ void AIAutoPanAudioProcessorEditor::editSectionTimeline(const juce::String& init
         editor->setReturnKeyStartsNewLine(true);
         editor->setSize(420, 180);
     }
+    sectionTimelineWindow->addComboBox("template",
+        juce::StringArray { "Templates & JSON...", "EDM 16/16/32 Drop", "Pop Verse-Chorus", "Export Timeline JSON...", "Import Timeline JSON..." },
+        "Quick presets / JSON:");
+    if (auto* cb = sectionTimelineWindow->getComboBoxComponent("template"))
+    {
+        juce::Component::SafePointer<AIAutoPanAudioProcessorEditor> safeCbThis(this);
+        cb->onChange = [safeCbThis, cb]() {
+            if (safeCbThis == nullptr || safeCbThis->sectionTimelineWindow == nullptr)
+                return;
+            const int idx = cb->getSelectedItemIndex();
+            cb->setSelectedItemIndex(0, juce::dontSendNotification);
+            auto* ed = safeCbThis->sectionTimelineWindow->getTextEditor("sections");
+            if (ed == nullptr)
+                return;
+            if (idx == 1)
+            {
+                ed->setText("0, 64, Breakdown, -1.5\n64, 128, Buildup, -0.5\n128, 256, Drop, 1.0\n256, 320, Breakdown, -1.5\n", false);
+            }
+            else if (idx == 2)
+            {
+                ed->setText("0, 32, Breakdown, -1.0\n32, 64, Buildup, 0.0\n64, 128, Drop, 0.5\n128, 160, Breakdown, -1.0\n160, 224, Drop, 0.8\n", false);
+            }
+            else if (idx == 3)
+            {
+                const auto text = ed->getText();
+                safeCbThis->fileChooser = std::make_unique<juce::FileChooser>(
+                    "Export Section Timeline JSON",
+                    juce::File::getSpecialLocation(juce::File::userDocumentsDirectory).getChildFile("section_timeline.json"),
+                    "*.json");
+                safeCbThis->fileChooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
+                    [text](const juce::FileChooser& fc) {
+                        auto f = fc.getResult();
+                        if (f == juce::File{})
+                            return;
+                        if (!f.hasFileExtension(".json"))
+                            f = f.withFileExtension(".json");
+                        auto* obj = new juce::DynamicObject();
+                        obj->setProperty("schemaVersion", 1);
+                        obj->setProperty("sectionsText", text);
+                        f.replaceWithText(juce::JSON::toString(juce::var(obj), true));
+                    });
+            }
+            else if (idx == 4)
+            {
+                safeCbThis->fileChooser = std::make_unique<juce::FileChooser>(
+                    "Import Section Timeline JSON",
+                    juce::File::getSpecialLocation(juce::File::userDocumentsDirectory),
+                    "*.json");
+                safeCbThis->fileChooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+                    [safeCbThis](const juce::FileChooser& fc) {
+                        if (safeCbThis == nullptr || safeCbThis->sectionTimelineWindow == nullptr)
+                            return;
+                        const auto f = fc.getResult();
+                        if (!f.existsAsFile())
+                            return;
+                        const auto parsed = juce::JSON::parse(f.loadFileAsString());
+                        if (auto* obj = parsed.getDynamicObject())
+                        {
+                            const auto txt = obj->getProperty("sectionsText").toString();
+                            if (txt.isNotEmpty())
+                                if (auto* targetEd = safeCbThis->sectionTimelineWindow->getTextEditor("sections"))
+                                    targetEd->setText(txt, false);
+                        }
+                    });
+            }
+        };
+    }
     sectionTimelineWindow->addButton("Sync Timeline", 1);
     sectionTimelineWindow->addButton("Disable Timeline", 2);
     sectionTimelineWindow->addButton("Cancel", 0);
@@ -2382,16 +2641,17 @@ void AIAutoPanAudioProcessorEditor::editSectionTimeline(const juce::String& init
                         continue;
                     juce::StringArray fields;
                     fields.addTokens(line, ",", "");
-                    float start = 0.0f, end = 0.0f;
-                    if (fields.size() != 3 || proposed.count >= aiautopan::kMaxTimelineSections
-                        || !parseFiniteNumber(fields[0], start) || !parseFiniteNumber(fields[1], end))
+                    float start = 0.0f, end = 0.0f, lufsOffset = 0.0f;
+                    if ((fields.size() != 3 && fields.size() != 4) || proposed.count >= aiautopan::kMaxTimelineSections
+                        || !parseFiniteNumber(fields[0], start) || !parseFiniteNumber(fields[1], end)
+                        || (fields.size() == 4 && !parseFiniteNumber(fields[3], lufsOffset)))
                     {
                         valid = false;
                         break;
                     }
                     const auto name = fields[2].trim().toLowerCase();
                     const int scene = name == "drop" ? 0 : name == "breakdown" ? 1 : name == "buildup" ? 2 : -1;
-                    proposed.sections[proposed.count++] = { start, end, scene };
+                    proposed.sections[proposed.count++] = { start, end, scene, std::clamp(lufsOffset, -6.0f, 3.0f) };
                 }
                 proposed.enabled = true;
                 if (!valid || !aiautopan::isValidSectionTimeline(proposed))
@@ -2512,69 +2772,145 @@ void AIAutoPanAudioProcessorEditor::runBatchStemRenderWithSaveDialog(std::vector
     if (stemFiles.empty())
         return;
 
-    juce::PopupMenu fmtMenu;
-    fmtMenu.addSectionHeader("Choose Offline Render Output Format");
-    fmtMenu.addItem(1, "24-Bit WAV (TPDF Dither + LUFS Target)");
-    fmtMenu.addItem(2, "16-Bit CD WAV (TPDF Dither + LUFS Target)");
-    fmtMenu.addItem(3, "32-Bit IEEE Float WAV (Lossless Studio Archive)");
-    fmtMenu.addItem(4, "24-Bit Lossless FLAC (TPDF Dither + LUFS Target)");
-    fmtMenu.addSeparator();
-    fmtMenu.addItem(11, "24-Bit WAV + Export Individual AI-Mixed Stems Folder");
-    fmtMenu.addItem(14, "24-Bit FLAC + Export Individual AI-Mixed Stems Folder");
+    const auto savedPrefs = audioProcessor.getBatchExportPrefs();
+    aiautopan::ui::BatchStemInspectorDialog::InitialOptions initOpts;
+    initOpts.formatId = savedPrefs.formatId;
+    initOpts.exportStems = savedPrefs.exportStems;
+    initOpts.exportVariants = savedPrefs.exportVariants;
+    initOpts.tailPadding = savedPrefs.tailPadding;
+    initOpts.codecPreview = savedPrefs.codecPreview;
+    initOpts.exportJson = savedPrefs.exportJson;
 
-    fmtMenu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(this),
-                          [this, stems = std::move(stemFiles)](int picked) {
-        if (picked <= 0)
-            return;
-
-        const bool exportStems = (picked > 10);
-        const int code = exportStems ? (picked - 10) : picked;
-        aiautopan::BatchRenderOptions opts;
-        opts.genre = static_cast<aiautopan::GenreProfile>(std::clamp(static_cast<int>(audioProcessor.getAPVTS().getRawParameterValue("genre")->load()), 0, static_cast<int>(aiautopan::GenreProfile::Count) - 1));
-        opts.loudnessTarget = static_cast<aiautopan::LoudnessTarget>(std::clamp(
-            static_cast<int>(audioProcessor.getAPVTS().getRawParameterValue("lufsTarget")->load()),
-            0, static_cast<int>(aiautopan::LoudnessTarget::Count) - 1));
-        opts.linearPhaseMaster = audioProcessor.getAPVTS().getRawParameterValue("linearPhaseMaster")->load() > 0.5f;
-        opts.refMatchPercent = audioProcessor.getAPVTS().getRawParameterValue("refMatchAmount")->load() * 0.01f;
-        opts.closedLoopPasses = 1;
-        opts.exportIndividualStems = exportStems;
-        opts.normalizeExactLufs = true;
-        opts.tpdfDither = true;
-        if (code == 2)      opts.format = aiautopan::BatchOutputFormat::Wav16;
-        else if (code == 3) opts.format = aiautopan::BatchOutputFormat::Wav32Float;
-        else if (code == 4) opts.format = aiautopan::BatchOutputFormat::Flac24;
-        else                opts.format = aiautopan::BatchOutputFormat::Wav24;
-
-        const juce::String ext = (opts.format == aiautopan::BatchOutputFormat::Flac24) ? ".flac" : ".wav";
-        const auto defaultOut = stems.front().getParentDirectory().getChildFile("Smartass_AI_Master" + ext);
-        fileChooser = std::make_unique<juce::FileChooser>(
-            "Save Offline AI Mix & Master (" + ext.toUpperCase() + ")",
-            defaultOut,
-            "*" + ext);
-
-        auto chooserFlags = juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles;
-        fileChooser->launchAsync(chooserFlags, [this, sList = stems, opts, ext](const juce::FileChooser& fc) {
-            auto outFile = fc.getResult();
-            if (outFile == juce::File{})
+    juce::Component::SafePointer<AIAutoPanAudioProcessorEditor> safeThis(this);
+    auto* inspector = new aiautopan::ui::BatchStemInspectorDialog(
+        stemFiles,
+        [safeThis](aiautopan::ui::BatchStemInspectorDialog::LaunchConfig cfg) {
+            if (safeThis == nullptr || cfg.selectedStems.empty())
                 return;
-            if (!outFile.hasFileExtension(ext))
-                outFile = outFile.withFileExtension(ext);
 
-            audioProcessor.startBatchStemRenderAsync(sList, outFile, opts);
-            batchProgressOverlay.setBounds(getLocalBounds());
-            batchProgressOverlay.setVisible(true);
-            batchProgressOverlay.toFront(true);
-        });
-    });
+            auto prefsToSave = safeThis->audioProcessor.getBatchExportPrefs();
+            prefsToSave.formatId = static_cast<int>(cfg.format) + 1;
+            prefsToSave.exportStems = cfg.exportIndividualStems;
+            prefsToSave.exportVariants = cfg.exportMixVariants;
+            prefsToSave.tailPadding = cfg.exportTailSeconds > 0.5f;
+            prefsToSave.codecPreview = cfg.auditionCodecPreview;
+            prefsToSave.exportJson = cfg.exportJsonReport;
+            safeThis->audioProcessor.setBatchExportPrefs(prefsToSave);
+
+            aiautopan::BatchRenderOptions opts;
+            opts.genre = static_cast<aiautopan::GenreProfile>(std::clamp(
+                static_cast<int>(safeThis->audioProcessor.getAPVTS().getRawParameterValue("genre")->load()),
+                0, static_cast<int>(aiautopan::GenreProfile::Count) - 1));
+            opts.loudnessTarget = static_cast<aiautopan::LoudnessTarget>(std::clamp(
+                static_cast<int>(safeThis->audioProcessor.getAPVTS().getRawParameterValue("lufsTarget")->load()),
+                0, static_cast<int>(aiautopan::LoudnessTarget::Count) - 1));
+            opts.linearPhaseMaster = safeThis->audioProcessor.getAPVTS().getRawParameterValue("linearPhaseMaster")->load() > 0.5f;
+            opts.refMatchPercent = safeThis->audioProcessor.getAPVTS().getRawParameterValue("refMatchAmount")->load() * 0.01f;
+            opts.closedLoopPasses = 1;
+            opts.format = cfg.format;
+            opts.exportIndividualStems = cfg.exportIndividualStems;
+            opts.exportMixVariants = cfg.exportMixVariants;
+            opts.exportJsonReport = cfg.exportJsonReport;
+            opts.exportTailSeconds = cfg.exportTailSeconds;
+            opts.normalizeExactLufs = true;
+            opts.tpdfDither = true;
+            if (!cfg.neuralStemModelPath.empty())
+            {
+                safeThis->audioProcessor.setCustomNeuralStemModelPath(juce::String(cfg.neuralStemModelPath));
+                opts.neuralStemModelPath = cfg.neuralStemModelPath;
+            }
+            else
+            {
+                const auto exeDir = juce::File::getSpecialLocation(juce::File::currentExecutableFile).getParentDirectory();
+                const auto modelFile = exeDir.getChildFile("Models").getChildFile("htdemucs_4stems.onnx");
+                if (modelFile.existsAsFile())
+                    opts.neuralStemModelPath = modelFile.getFullPathName().toStdString();
+            }
+
+            const juce::String ext = (opts.format == aiautopan::BatchOutputFormat::Flac24) ? ".flac" : ".wav";
+            const auto savedOutDir = juce::File(safeThis->audioProcessor.getBatchExportPrefs().lastOutputDir);
+            const auto baseOutDir = savedOutDir.isDirectory() ? savedOutDir : cfg.selectedStems.front().getParentDirectory();
+            const auto defaultOut = baseOutDir.getChildFile("Smartass_AI_Master" + ext);
+            safeThis->fileChooser = std::make_unique<juce::FileChooser>(
+                "Save Offline AI Mix & Master (" + ext.toUpperCase() + ")",
+                defaultOut,
+                "*" + ext);
+
+            auto chooserFlags = juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles;
+            const bool wantCodecPreview = cfg.auditionCodecPreview;
+            safeThis->fileChooser->launchAsync(chooserFlags, [safeThis, sList = std::move(cfg.selectedStems), opts, ext, wantCodecPreview](const juce::FileChooser& fc) {
+                if (safeThis == nullptr)
+                    return;
+                auto outFile = fc.getResult();
+                if (outFile == juce::File{})
+                    return;
+                if (!outFile.hasFileExtension(ext))
+                    outFile = outFile.withFileExtension(ext);
+
+                auto dirPrefs = safeThis->audioProcessor.getBatchExportPrefs();
+                dirPrefs.lastOutputDir = outFile.getParentDirectory().getFullPathName();
+                safeThis->audioProcessor.setBatchExportPrefs(dirPrefs);
+
+                safeThis->pendingBatchCodecAuditionFile = wantCodecPreview ? outFile : juce::File();
+                safeThis->audioProcessor.startBatchStemRenderAsync(sList, outFile, opts);
+                safeThis->batchProgressOverlay.setBounds(safeThis->getLocalBounds());
+                safeThis->batchProgressOverlay.setVisible(true);
+                safeThis->batchProgressOverlay.toFront(true);
+            });
+        },
+        audioProcessor.getCustomNeuralStemModelPath().toStdString(),
+        initOpts);
+
+    juce::DialogWindow::LaunchOptions lo;
+    lo.dialogTitle = "Smartass VST - Offline Batch Stem Inspector";
+    lo.dialogBackgroundColour = juce::Colour(0xFF0F172A);
+    lo.content.setOwned(inspector);
+    lo.componentToCentreAround = this;
+    lo.escapeKeyTriggersCloseButton = true;
+    lo.useNativeTitleBar = true;
+    lo.resizable = true;
+    lo.launchAsync();
 }
 
 void AIAutoPanAudioProcessorEditor::mouseDown(const juce::MouseEvent& e)
 {
     draggingEqBand = -1;
+    const auto pt = e.position;
+    if (!standaloneKeyTempoRect.isEmpty() && standaloneKeyTempoRect.toFloat().expanded(2.0f).contains(pt))
+    {
+        juce::Component::SafePointer<AIAutoPanAudioProcessorEditor> safeThis(this);
+        auto* aw = new juce::AlertWindow("Song Key & Tempo Pin",
+            "Pin a manual BPM and musical key root, or reset to automatic detection.",
+            juce::MessageBoxIconType::NoIcon);
+        const float curBpm = audioProcessor.getPinnedBpm();
+        aw->addTextEditor("bpm", curBpm >= 40.0f ? juce::String(curBpm, 1) : "120", "BPM (40-240, or 0 for Auto):");
+        juce::StringArray keyChoices { "Auto", "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" };
+        aw->addComboBox("key", keyChoices, "Musical Key Root:");
+        if (auto* cb = aw->getComboBoxComponent("key"))
+            cb->setSelectedItemIndex(std::clamp(audioProcessor.getPinnedKeyRoot() + 1, 0, 12), juce::dontSendNotification);
+        aw->addButton("Pin Override", 1, juce::KeyPress(juce::KeyPress::returnKey));
+        aw->addButton("Reset Auto", 2);
+        aw->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
+        aw->enterModalState(true, juce::ModalCallbackFunction::create([safeThis, aw](int res) {
+            std::unique_ptr<juce::AlertWindow> cleanup(aw);
+            if (safeThis == nullptr || res == 0)
+                return;
+            if (res == 2)
+            {
+                safeThis->audioProcessor.setKeyTempoOverride(false, 0.0f, -1);
+                return;
+            }
+            const float bpm = aw->getTextEditorContents("bpm").getFloatValue();
+            int keyRoot = -1;
+            if (auto* cb = aw->getComboBoxComponent("key"))
+                keyRoot = cb->getSelectedItemIndex() - 1;
+            safeThis->audioProcessor.setKeyTempoOverride(true, bpm, keyRoot);
+        }), true);
+        return;
+    }
+
     if (lastSpecRect.isEmpty())
         return;
-
-    const auto pt = e.position;
     if (lastSpecRect.expanded(8.0f).contains(pt))
     {
         const float midY = lastSpecRect.getCentreY();
@@ -2597,6 +2933,19 @@ void AIAutoPanAudioProcessorEditor::mouseDown(const juce::MouseEvent& e)
             draggingEqBand = bestBand;
             dragStartMouseY = pt.y;
             dragStartOffsetDb = audioProcessor.getUserEq6OffsetDb(bestBand);
+        }
+        else if (e.mods.isRightButtonDown() || e.mods.isShiftDown() || pt.y <= lastSpecRect.getY() + 20.0f)
+        {
+            const int band24 = aiautopan::ui::band24IndexForX(lastSpecRect, pt.x);
+            if (band24 >= 0)
+            {
+                const bool excluded = audioProcessor.toggleSurgicalBandExclusion(band24);
+                const float hz = aiautopan::kBand24CenterHz[static_cast<size_t>(band24)];
+                activeHoverCoachLine = juce::String(excluded ? "Pinned Surgical Band (Protected): "
+                                                             : "Unpinned Surgical Band: ")
+                                     + juce::String(static_cast<int>(std::round(hz))) + " Hz";
+                repaint();
+            }
         }
     }
 }
@@ -2786,9 +3135,12 @@ void AIAutoPanAudioProcessorEditor::showStudioScorecardDialog()
         sc.passedCount < 6 ? "Fix All Below A+" : "Awesome!",
         "Close",
         this);
-    juce::AlertWindow::showAsync(opts, [this, needFix = (sc.passedCount < 6)](int res) {
+    juce::Component::SafePointer<AIAutoPanAudioProcessorEditor> safeThis(this);
+    juce::AlertWindow::showAsync(opts, [safeThis, needFix = (sc.passedCount < 6)](int res) {
+        if (safeThis == nullptr)
+            return;
         if (res == 1 && needFix)
-            audioProcessor.applyMixDoctorAutoFix();
+            safeThis->audioProcessor.applyMixDoctorAutoFix();
     });
 }
 
@@ -2814,9 +3166,12 @@ void AIAutoPanAudioProcessorEditor::showQuickStartGuideDialog()
         "Start AI Mix All Now",
         "Close",
         this);
-    juce::AlertWindow::showAsync(opts, [this](int res) {
+    juce::Component::SafePointer<AIAutoPanAudioProcessorEditor> safeThis(this);
+    juce::AlertWindow::showAsync(opts, [safeThis](int res) {
+        if (safeThis == nullptr)
+            return;
         if (res == 1)
-            startOrReviewMasterMix();
+            safeThis->startOrReviewMasterMix();
     });
 }
 
@@ -2850,9 +3205,12 @@ void AIAutoPanAudioProcessorEditor::showMasterMixOverviewDialog()
         "Run AI Mix All",
         "Close",
         this);
-    juce::AlertWindow::showAsync(opts, [this](int res) {
+    juce::Component::SafePointer<AIAutoPanAudioProcessorEditor> safeThis(this);
+    juce::AlertWindow::showAsync(opts, [safeThis](int res) {
+        if (safeThis == nullptr)
+            return;
         if (res == 1)
-            startOrReviewMasterMix();
+            safeThis->startOrReviewMasterMix();
     });
 }
 
@@ -2878,23 +3236,40 @@ void AIAutoPanAudioProcessorEditor::showProblemSpotsDialog()
             msg << "Bar " << s.bar << " (PPQ " << juce::String(s.ppq, 2) << ", "
                 << aiautopan::getMixSectionName(s.section) << "):  " << s.issue << "\n";
         }
-        msg << "\nFind each PPQ position in your DAW and listen. 'Auto-Fix Mix' re-runs the Mix Doctor across the whole mix (it does not edit individual bars).";
+        msg << "\nChoose a fix scope below (Whole Mix or a specific Section) and click 'Apply Fix'.";
     }
 
-    auto opts = juce::MessageBoxOptions::makeOptionsYesNoCancel(
-        juce::MessageBoxIconType::InfoIcon,
-        "Smartass VST - AI Problem-Spot Finder",
-        msg,
-        "Auto-Fix Mix",
-        "Clear List",
-        "Close",
-        this);
-    juce::AlertWindow::showAsync(opts, [this](int res) {
+    juce::Component::SafePointer<AIAutoPanAudioProcessorEditor> safeThis(this);
+    auto* aw = new juce::AlertWindow("Smartass VST - AI Problem-Spot Finder", msg, juce::MessageBoxIconType::InfoIcon);
+    aw->addComboBox("scope",
+        juce::StringArray { "Whole Mix (Mix Doctor)", "Drop Section", "Breakdown Section", "Buildup Section" },
+        "Auto-Fix Scope:");
+    aw->addButton("Apply Fix", 1, juce::KeyPress(juce::KeyPress::returnKey));
+    aw->addButton("Clear List", 2);
+    aw->addButton("Close", 0, juce::KeyPress(juce::KeyPress::escapeKey));
+    aw->enterModalState(true, juce::ModalCallbackFunction::create([safeThis, aw](int res) {
+        std::unique_ptr<juce::AlertWindow> cleanup(aw);
+        if (safeThis == nullptr)
+            return;
         if (res == 1)
-            audioProcessor.applyMixDoctorAutoFix();
+        {
+            int scopeIdx = 0;
+            if (auto* cb = aw->getComboBoxComponent("scope"))
+                scopeIdx = cb->getSelectedItemIndex();
+            if (scopeIdx == 1)
+                safeThis->audioProcessor.applyProblemSpotSectionRefinement(aiautopan::MixSection::Drop);
+            else if (scopeIdx == 2)
+                safeThis->audioProcessor.applyProblemSpotSectionRefinement(aiautopan::MixSection::Breakdown);
+            else if (scopeIdx == 3)
+                safeThis->audioProcessor.applyProblemSpotSectionRefinement(aiautopan::MixSection::Buildup);
+            else
+                safeThis->audioProcessor.applyMixDoctorAutoFix();
+        }
         else if (res == 2)
-            audioProcessor.clearProblemSpots();
-    });
+        {
+            safeThis->audioProcessor.clearProblemSpots();
+        }
+    }), true);
 }
 
 void AIAutoPanAudioProcessorEditor::openActionSearch()
@@ -3110,6 +3485,19 @@ void AIAutoPanAudioProcessorEditor::showPresetsAndMasterMenu(const juce::String&
     menu.addItem(2928, "Redo Last Undone Mix Directive (This Track)...");
     menu.addItem(2927, "Edit and Sync Section Timeline...", !cachedSnapshot.isMasterListening);
     menu.addItem(2917, "Session Diagnostics...");
+    menu.addItem(2941, "Export Diagnostic Report...");
+    menu.addItem(2942, "Check for Updates (GitHub Releases)...");
+    {
+        juce::PopupMenu nlMenu;
+        nlMenu.addItem(2943, "Custom AI Mix Prompt...");
+        nlMenu.addSeparator();
+        nlMenu.addItem(2945, "Cut Vocal in Drop");
+        nlMenu.addItem(2946, "Tighten 808 Mud");
+        nlMenu.addItem(2947, "Wider Synths in Chorus");
+        nlMenu.addItem(2948, "Warmer Analog Master");
+        menu.addSubMenu("AI Mix Prompt (Natural Language)", nlMenu);
+    }
+    menu.addItem(2944, "Refine Master Mix (Closed-Loop)...", cachedSnapshot.masterBusMode);
     menu.addItem(138,
                  renderVerificationInProgress ? "Analyzing Completed Render..." : "Verify Completed Render...",
                  !renderVerificationInProgress);
@@ -3124,6 +3512,7 @@ void AIAutoPanAudioProcessorEditor::showPresetsAndMasterMenu(const juce::String&
         codec.addItem(2933, "Prepare Codec Preview...", !renderVerificationInProgress && mode == 0);
         codec.addItem(2934, "Original", ready, mode == 1);
         codec.addItem(2935, "Vorbis (nominal 128 kbps)", ready, mode == 2);
+        codec.addItem(2938, "Codec Artifacts Delta (Orig - Encoded)", ready, mode == 3);
         codec.addItem(2936, "Stop Codec Preview", mode != 0);
         menu.addSubMenu("Codec Preview", codec);
     }
@@ -3338,8 +3727,45 @@ void AIAutoPanAudioProcessorEditor::showPresetsAndMasterMenu(const juce::String&
         assistantMenu.addSeparator();
         assistantMenu.addItem(2940, "Forget Learned Role Corrections (" + juce::String(static_cast<int>(learnedCount)) + " saved)",
                               learnedCount > 0);
+        assistantMenu.addItem(2943, "Forget Personal Mix Taste Profile",
+                              audioProcessor.hasPersonalMixTaste());
     }
     advancedMenu.addSubMenu("Studio Assistants", assistantMenu);
+    {
+        juce::PopupMenu smartToolsMenu;
+        smartToolsMenu.addItem(2955, "Morph Reference Bank A <-> B (25% B)");
+        smartToolsMenu.addItem(2950, "Morph Reference Bank A <-> B (50% Blend)");
+        smartToolsMenu.addItem(2956, "Morph Reference Bank A <-> B (75% B)");
+        smartToolsMenu.addSeparator();
+        smartToolsMenu.addItem(2951, "Apply EDM Club Masking Template");
+        smartToolsMenu.addItem(2952, "Apply Hip-Hop Vocal + 808 Masking Template");
+        smartToolsMenu.addItem(2953, "Apply Live Band Masking Template");
+        smartToolsMenu.addItem(2954, "Refine Sections from Problem Spots");
+        smartToolsMenu.addSeparator();
+        smartToolsMenu.addItem(2957, "AI Prompt Follow-Up: Less Aggressive");
+        smartToolsMenu.addItem(2958, "AI Prompt Follow-Up: Stronger");
+        smartToolsMenu.addItem(2959, "AI Prompt Follow-Up: Undo Last Turn");
+        smartToolsMenu.addSeparator();
+        for (int s = 0; s < 4; ++s)
+        {
+            const juce::String lbl = juce::String::charToString(static_cast<juce::juce_wchar>('A' + s));
+            const bool populated = audioProcessor.getMixSnapshotSlotPopulated(s);
+            const auto customLbl = audioProcessor.getMixSnapshotSlotLabel(s);
+            const auto diffTxt = populated ? audioProcessor.getMixSnapshotDiffSummary(s) : juce::String();
+            const juce::String slotDesc = customLbl.isNotEmpty() ? (lbl + " (" + customLbl + ")") : lbl;
+            smartToolsMenu.addItem(2960 + s, "Save Mix Snapshot " + lbl);
+            smartToolsMenu.addItem(2964 + s,
+                                   "Recall Snapshot " + slotDesc + (diffTxt.isNotEmpty() ? (" [" + diffTxt + "]") : ""),
+                                   populated,
+                                   audioProcessor.getActiveMixSnapshotSlot() == s);
+            smartToolsMenu.addItem(2970 + s, "Rename Snapshot " + lbl + "...", populated);
+        }
+        smartToolsMenu.addSeparator();
+        smartToolsMenu.addItem(2974, "Protect Vocal Presence (2.5-4 kHz) Bands");
+        smartToolsMenu.addItem(2975, "Clear All Surgical Band Pins");
+        advancedMenu.addSubMenu("Smart Mix Tools (Templates / Morph / Snapshots)", smartToolsMenu);
+        advancedMenu.addItem(2968, "Custom AI Models (ONNX)...");
+    }
     menu.addSubMenu("Advanced Processing", advancedMenu);
     menu.addSeparator();
     if (cachedSnapshot.demoModeActive)
@@ -3349,8 +3775,11 @@ void AIAutoPanAudioProcessorEditor::showPresetsAndMasterMenu(const juce::String&
     if (search.isNotEmpty())
         menu = makeActionSearchResults(menu, search, 285);
 
+    juce::Component::SafePointer<AIAutoPanAudioProcessorEditor> menuSafeThis(this);
     menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&savePresetButton),
-                       [this, voxCleanOn, inGuardOn, clashFixOn, autoDocOn, headroomOn, spotOn, deBoomOn, mstrMsOn, voxStackOn, subScOn, intimOn, staticOn, freezeOn, lowLockOn, dynMixOn, pendingTrackChoices](int chosen) {
+                       [this, menuSafeThis, voxCleanOn, inGuardOn, clashFixOn, autoDocOn, headroomOn, spotOn, deBoomOn, mstrMsOn, voxStackOn, subScOn, intimOn, staticOn, freezeOn, lowLockOn, dynMixOn, pendingTrackChoices](int chosen) {
+                           if (menuSafeThis == nullptr || chosen == 0)
+                               return;
                            switch (chosen)
                            {
                                case 2929: confirmProposalHistory(false); return;
@@ -3364,8 +3793,81 @@ void AIAutoPanAudioProcessorEditor::showPresetsAndMasterMenu(const juce::String&
                                case 2933: openCodecAuditionChooser(); return;
                                case 2934: startCodecAudition(1); return;
                                case 2935: startCodecAudition(2); return;
+                               case 2938: startCodecAudition(3); return;
                                case 2936: audioProcessor.stopCodecAudition(); return;
                                case 2937: confirmStopWaitingForMixDelivery(); return;
+                               case 2950: case 2955: case 2956:
+                               {
+                                   const float blend = (chosen == 2955) ? 0.25f : ((chosen == 2956) ? 0.75f : 0.50f);
+                                   if (!audioProcessor.morphReferenceBankAB(blend))
+                                       juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
+                                           "Reference Morph Unavailable",
+                                           "Load valid reference tracks into Bank Slots A and B first.");
+                                   return;
+                               }
+                               case 2957: audioProcessor.applyNaturalLanguageMixPrompt("less aggressive"); return;
+                               case 2958: audioProcessor.applyNaturalLanguageMixPrompt("more"); return;
+                               case 2959: audioProcessor.applyNaturalLanguageMixPrompt("undo"); return;
+                               case 2951: audioProcessor.applyMaskingTemplatePreset(aiautopan::MaskingTemplatePreset::EDMClub); return;
+                               case 2952: audioProcessor.applyMaskingTemplatePreset(aiautopan::MaskingTemplatePreset::HipHopVocal808); return;
+                               case 2953: audioProcessor.applyMaskingTemplatePreset(aiautopan::MaskingTemplatePreset::LiveBand); return;
+                               case 2954: audioProcessor.applyProblemSpotSectionRefinement(aiautopan::MixSection::Drop); return;
+                               case 2960: case 2961: case 2962: case 2963:
+                                   audioProcessor.saveMixSnapshotSlot(chosen - 2960);
+                                   return;
+                               case 2964: case 2965: case 2966: case 2967:
+                                   audioProcessor.recallMixSnapshotSlot(chosen - 2964);
+                                   return;
+                               case 2970: case 2971: case 2972: case 2973:
+                               {
+                                   const int sIdx = chosen - 2970;
+                                   juce::Component::SafePointer<AIAutoPanAudioProcessorEditor> safeThis(this);
+                                   auto* aw = new juce::AlertWindow("Rename Mix Snapshot " + juce::String::charToString(static_cast<juce::juce_wchar>('A' + sIdx)),
+                                       "Enter a label for this snapshot slot:", juce::MessageBoxIconType::NoIcon);
+                                   aw->addTextEditor("label", audioProcessor.getMixSnapshotSlotLabel(sIdx), "Slot label:");
+                                   aw->addButton("Save", 1, juce::KeyPress(juce::KeyPress::returnKey));
+                                   aw->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
+                                   aw->enterModalState(true, juce::ModalCallbackFunction::create([safeThis, aw, sIdx](int res) {
+                                       std::unique_ptr<juce::AlertWindow> cleanup(aw);
+                                       if (res == 1 && safeThis != nullptr)
+                                           safeThis->audioProcessor.renameMixSnapshotSlot(sIdx, aw->getTextEditorContents("label"));
+                                   }), true);
+                                   return;
+                               }
+                               case 2974:
+                                   audioProcessor.protectVocalPresenceBands24();
+                                   return;
+                               case 2975:
+                                   audioProcessor.clearSurgicalBandExclusions();
+                                   return;
+                               case 2968:
+                               {
+                                   juce::Component::SafePointer<AIAutoPanAudioProcessorEditor> safeThis(this);
+                                   auto* aw = new juce::AlertWindow("Custom AI Models (ONNX)",
+                                       "Optionally choose custom .onnx files for Role Classifier or Mix Regressor (leave blank for bundled defaults):",
+                                       juce::MessageBoxIconType::NoIcon);
+                                   aw->addTextEditor("role", audioProcessor.getCustomRoleClassifierModelPath(), "Role Classifier (.onnx):");
+                                   aw->addTextEditor("reg", audioProcessor.getCustomMixRegressorModelPath(), "Mix Regressor (.onnx):");
+                                   aw->addButton("Apply", 1, juce::KeyPress(juce::KeyPress::returnKey));
+                                   aw->addButton("Reset Defaults", 2);
+                                   aw->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
+                                   aw->enterModalState(true, juce::ModalCallbackFunction::create([safeThis, aw](int res) {
+                                       std::unique_ptr<juce::AlertWindow> cleanup(aw);
+                                       if (safeThis == nullptr || res == 0)
+                                           return;
+                                       if (res == 2)
+                                       {
+                                           safeThis->audioProcessor.setCustomOnnxModels({}, {});
+                                           return;
+                                       }
+                                       const auto roleP = aw->getTextEditorContents("role").trim();
+                                       const auto regP = aw->getTextEditorContents("reg").trim();
+                                       if (!safeThis->audioProcessor.setCustomOnnxModels(roleP, regP))
+                                           juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
+                                               "Custom AI Models", "One or more selected .onnx files could not be loaded.");
+                                   }), true);
+                                   return;
+                               }
                                case 2940:
                                {
                                    const auto options = juce::MessageBoxOptions::makeOptionsOkCancel(
@@ -3377,6 +3879,19 @@ void AIAutoPanAudioProcessorEditor::showPresetsAndMasterMenu(const juce::String&
                                    juce::AlertWindow::showAsync(options, [safeThis](int result) {
                                        if (safeThis != nullptr && result == 1)
                                            safeThis->audioProcessor.resetLearnedRoleCorrections();
+                                   });
+                                   return;
+                               }
+                               case 2943:
+                               {
+                                   const auto options = juce::MessageBoxOptions::makeOptionsOkCancel(
+                                       juce::MessageBoxIconType::QuestionIcon, "Forget Personal Mix Taste Profile",
+                                       "Clears all locally saved per-genre vocal, bass, brightness, and width taste nudges on this computer.",
+                                       "Forget", "Cancel", this);
+                                   juce::Component::SafePointer<AIAutoPanAudioProcessorEditor> safeThis(this);
+                                   juce::AlertWindow::showAsync(options, [safeThis](int result) {
+                                       if (safeThis != nullptr && result == 1)
+                                           safeThis->audioProcessor.resetPersonalMixTaste();
                                    });
                                    return;
                                }
@@ -3411,6 +3926,76 @@ void AIAutoPanAudioProcessorEditor::showPresetsAndMasterMenu(const juce::String&
                                setBoolP("staticMixLocked", mode == 1);
                                setBoolP("freezeMix", mode == 2);
                            };
+                           if (chosen >= 2943 && chosen <= 2948)
+                           {
+                               switch (chosen)
+                               {
+                                   case 2943:
+                                   {
+                                       juce::Component::SafePointer<AIAutoPanAudioProcessorEditor> safeThis(this);
+                                       auto* aw = new juce::AlertWindow("AI Mix Prompt",
+                                           "Describe the mix adjustment (e.g. \"make the vocal cut through the drop\", \"tighten the 808 mud\", \"wider synths, warmer master\"):",
+                                           juce::MessageBoxIconType::NoIcon);
+                                       aw->addTextEditor("prompt", "", "Mix instruction:");
+                                       aw->addButton("Apply", 1, juce::KeyPress(juce::KeyPress::returnKey));
+                                       aw->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
+                                       aw->enterModalState(true, juce::ModalCallbackFunction::create([safeThis, aw](int res) {
+                                           std::unique_ptr<juce::AlertWindow> cleanup(aw);
+                                           if (res != 1 || safeThis == nullptr)
+                                               return;
+                                           const auto text = aw->getTextEditorContents("prompt").trim();
+                                           const auto parsed = safeThis->audioProcessor.applyNaturalLanguageMixPrompt(text);
+                                           juce::String msg;
+                                           if (!parsed.matchedAny)
+                                               msg = "No matching mix directives found for: \"" + text + "\".";
+                                           else
+                                           {
+                                               for (const auto& r : parsed.reasons)
+                                                   msg << "- " << juce::String::fromUTF8(r.c_str()) << "\n";
+                                           }
+                                           juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::InfoIcon,
+                                               "AI Mix Prompt", msg.isEmpty() ? juce::String("Applied mix prompt adjustments.") : msg);
+                                       }), true);
+                                       break;
+                                   }
+                                   case 2944:
+                                   {
+                                       const auto plan = audioProcessor.getLiveMasterRefinePlan();
+                                       if (!plan.needed)
+                                       {
+                                           juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::InfoIcon,
+                                               "Refine Master Mix", "Master output is within target loudness, true-peak, and tonal balance bounds.");
+                                       }
+                                       else
+                                       {
+                                           juce::Component::SafePointer<AIAutoPanAudioProcessorEditor> safeThis(this);
+                                           juce::String msg = "Recommended closed-loop refinements:\n";
+                                           for (const auto& r : plan.reasons)
+                                               msg << "- " << juce::String::fromUTF8(r.c_str()) << "\n";
+                                           juce::AlertWindow::showOkCancelBox(juce::MessageBoxIconType::QuestionIcon,
+                                               "Refine Master Mix", msg + "\nApply these refinements to the active master?",
+                                               "Apply Refinement", "Cancel", nullptr,
+                                               juce::ModalCallbackFunction::create([safeThis, plan](int res) {
+                                                   if (res == 1 && safeThis != nullptr)
+                                                       safeThis->audioProcessor.applyLiveMasterRefinePlan(plan);
+                                               }));
+                                       }
+                                       break;
+                                   }
+                                   default:
+                                   {
+                                       static constexpr const char* kQuickPrompts[] = {
+                                           "make the vocal cut through the drop",
+                                           "tighten the 808 mud",
+                                           "wider synths in the chorus",
+                                           "warmer analog master, less harshness"
+                                       };
+                                       audioProcessor.applyNaturalLanguageMixPrompt(kQuickPrompts[chosen - 2945]);
+                                       break;
+                                   }
+                               }
+                               return;
+                           }
                            if (chosen == 285) openActionSearch();
                            else if (chosen == 287)
                                audioProcessor.setBlockIncomingMasterDirectives(
@@ -3620,9 +4205,81 @@ void AIAutoPanAudioProcessorEditor::showPresetsAndMasterMenu(const juce::String&
                                    juce::MessageBoxIconType::InfoIcon, "Reference Comparison",
                                    AIAutoPanAudioProcessor::formatReferenceComparison(audioProcessor.getUIStateSnapshot()));
                            else if (chosen == 2917)
-                               juce::AlertWindow::showMessageBoxAsync(
+                           {
+                               juce::Component::SafePointer<AIAutoPanAudioProcessorEditor> safeDiagThis(this);
+                               const auto opts = juce::MessageBoxOptions::makeOptionsYesNoCancel(
                                    juce::MessageBoxIconType::InfoIcon, "Session Diagnostics",
-                                   audioProcessor.getSessionDiagnostics());
+                                   audioProcessor.getSessionDiagnostics(),
+                                   "Save Report (.txt)...", "Copy to Clipboard", "Close", this);
+                               juce::AlertWindow::showAsync(opts, [safeDiagThis](int res) {
+                                   if (res == 0 || safeDiagThis == nullptr)
+                                       return;
+                                   const auto reportText = aiautopan::ui::buildDiagnosticBundleText(
+                                       safeDiagThis->audioProcessor.getName(),
+#ifdef JucePlugin_VersionString
+                                       juce::String(JucePlugin_VersionString),
+#else
+                                       juce::String("1.0.0.17"),
+#endif
+                                       safeDiagThis->audioProcessor.wrapperType,
+                                       safeDiagThis->audioProcessor.getSampleRate(),
+                                       safeDiagThis->audioProcessor.getBlockSize(),
+                                       safeDiagThis->audioProcessor.getSessionDiagnostics(),
+                                       safeDiagThis->audioProcessor.getPeerVersionMismatchWarning());
+                                   if (res == 2)
+                                   {
+                                       juce::SystemClipboard::copyTextToClipboard(reportText);
+                                       juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::InfoIcon,
+                                           "Session Diagnostics", "Diagnostic report copied to clipboard.");
+                                       return;
+                                   }
+                                   const auto defaultFile = juce::File::getSpecialLocation(juce::File::userDesktopDirectory)
+                                       .getChildFile("SmartassVST_Diagnostics.txt");
+                                   safeDiagThis->fileChooser = std::make_unique<juce::FileChooser>(
+                                       "Export Smartass VST Diagnostic Report", defaultFile, "*.txt");
+                                   safeDiagThis->fileChooser->launchAsync(
+                                       juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::warnAboutOverwriting,
+                                       [reportText](const juce::FileChooser& chooser) {
+                                           const auto target = chooser.getResult();
+                                           if (target != juce::File())
+                                               target.replaceWithText(reportText);
+                                       });
+                               });
+                           }
+                           else if (chosen == 2941)
+                           {
+                               const auto reportText = aiautopan::ui::buildDiagnosticBundleText(
+                                   audioProcessor.getName(),
+#ifdef JucePlugin_VersionString
+                                   juce::String(JucePlugin_VersionString),
+#else
+                                   juce::String("1.0.0.14"),
+#endif
+                                   audioProcessor.wrapperType,
+                                   audioProcessor.getSampleRate(),
+                                   audioProcessor.getBlockSize(),
+                                   audioProcessor.getSessionDiagnostics(),
+                                   audioProcessor.getPeerVersionMismatchWarning());
+                               const auto defaultFile = juce::File::getSpecialLocation(juce::File::userDesktopDirectory)
+                                   .getChildFile("SmartassVST_Diagnostics.txt");
+                               fileChooser = std::make_unique<juce::FileChooser>(
+                                   "Export Smartass VST Diagnostic Report", defaultFile, "*.txt");
+                               fileChooser->launchAsync(
+                                   juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::warnAboutOverwriting,
+                                   [reportText](const juce::FileChooser& chooser) {
+                                       const auto target = chooser.getResult();
+                                       if (target == juce::File())
+                                           return;
+                                       if (target.replaceWithText(reportText))
+                                           juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::InfoIcon,
+                                               "Diagnostic Report Saved", "Saved diagnostic report to:\n" + target.getFullPathName());
+                                       else
+                                           juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
+                                               "Save Failed", "Could not write diagnostic report to:\n" + target.getFullPathName());
+                                   });
+                           }
+                           else if (chosen == 2942)
+                               aiautopan::ui::launchReleasesUpdateCheck();
                            else if (chosen == 2918)
                                toggleP("economyAnalysis", cachedSnapshot.economyAnalysis);
                            else if (chosen == 138) openRenderedAudioVerificationChooser();
@@ -3684,7 +4341,7 @@ void AIAutoPanAudioProcessorEditor::showPresetsAndMasterMenu(const juce::String&
                                updateContrastPalette();
                                replaceMutedTextColour(*this, previousMuted);
                                studioLnf.setColour(juce::ComboBox::outlineColourId, kPanelBorder);
-                               studioLnf.setColour(juce::Slider::textBoxOutlineColourId, kPanelBorder);
+                               studioLnf.setColour(juce::Slider::textBoxOutlineColourId, juce::Colours::transparentBlack);
                                saveAppearance();
                                repaint();
                            }
@@ -4091,6 +4748,7 @@ void AIAutoPanAudioProcessorEditor::timerCallback()
     if (autoMixAbButton.isVisible() != cachedSnapshot.autoMixAbAvailable)
     {
         autoMixAbButton.setVisible(cachedSnapshot.autoMixAbAvailable);
+        revertProposalQuickBtn.setVisible(cachedSnapshot.autoMixAbAvailable);
         autoMixPreferenceButton.setVisible(cachedSnapshot.autoMixAbAvailable);
         resized();
     }
@@ -4211,14 +4869,39 @@ void AIAutoPanAudioProcessorEditor::timerCallback()
         {
             summary << "Offline AI Mix & Master Completed!\n\n"
                     << "Stems Mixed : " << res.renderedStemCount
+                    << (res.neuralSeparationUsed ? " [Neural 4-Stem]" : "")
                     << (res.exportedStemFilesCount > 0 ? (" (+" + juce::String(res.exportedStemFilesCount) + " individual stems exported)") : "") << "\n"
                     << "Master LUFS : " << juce::String(res.masterIntegratedLufs, 1) << " LUFS-I"
                     << "   |   LRA: " << juce::String(res.masterLoudnessRangeLu, 1) << " LU"
                     << "   |   True-Peak: " << juce::String(res.masterMaxTruePeakDbTp, 2) << " dBTP"
                     << "\n\nMeasured from the exported master. True-peak and loudness targets are not guaranteed.";
+
+            if (pendingBatchCodecAuditionFile.existsAsFile())
+            {
+                const auto auditionFile = pendingBatchCodecAuditionFile;
+                pendingBatchCodecAuditionFile = juce::File();
+                const auto cancel = renderVerificationCancelFlag;
+                cancel->store(false, std::memory_order_relaxed);
+                if (renderVerificationPool == nullptr)
+                    renderVerificationPool = std::make_unique<juce::ThreadPool>(1);
+                const double hostRate = audioProcessor.getSampleRate();
+                juce::Component::SafePointer<AIAutoPanAudioProcessorEditor> safeThis(this);
+                renderVerificationPool->addJob([safeThis, cancel, auditionFile, hostRate]() {
+                    auto codecRes = aiautopan::prepareCodecAudition(auditionFile, cancel.get(), hostRate);
+                    if (cancel->load(std::memory_order_relaxed))
+                        return;
+                    juce::MessageManager::callAsync([safeThis, codecRes = std::move(codecRes)]() mutable {
+                        if (safeThis == nullptr || !codecRes.data)
+                            return;
+                        if (safeThis->audioProcessor.installCodecAudition(std::move(codecRes.data)))
+                            safeThis->startCodecAudition(2);
+                    });
+                });
+            }
         }
         else
         {
+            pendingBatchCodecAuditionFile = juce::File();
             summary = res.summaryReport.empty()
                 ? "Offline Batch Render could not read one or more selected audio files or write output."
                 : juce::String(res.summaryReport);
@@ -4258,10 +4941,21 @@ void AIAutoPanAudioProcessorEditor::paint(juce::Graphics& g)
     if (brandIcon.isValid())
         g.drawImageWithin(brandIcon, 12, 8, 26, 26, juce::RectanglePlacement::centred);
 
+    if (!standaloneKeyTempoRect.isEmpty() && cachedSnapshot.keyTempoSummary.isNotEmpty())
+    {
+        g.setColour(juce::Colour(0xFF0A0F1A));
+        g.fillRoundedRectangle(standaloneKeyTempoRect.toFloat(), 4.0f);
+        g.setColour(cachedSnapshot.keyTempoPinned ? kWarnAmber : kPanelBorder);
+        g.drawRoundedRectangle(standaloneKeyTempoRect.toFloat(), 4.0f, 1.0f);
+        g.setColour(cachedSnapshot.keyTempoPinned ? kWarnAmber : kAccentCyan);
+        g.setFont(juce::FontOptions(10.5f, juce::Font::bold));
+        g.drawText(cachedSnapshot.keyTempoSummary, standaloneKeyTempoRect, juce::Justification::centred);
+    }
+
     g.setColour(kAccentCyan);
-    g.setFont(juce::FontOptions(cachedSnapshot.demoModeActive ? 16.0f : 17.5f, juce::Font::bold));
+    g.setFont(juce::FontOptions(cachedSnapshot.demoModeActive ? 14.5f : 15.5f, juce::Font::bold));
     g.drawText(cachedSnapshot.demoModeActive ? "SMARTASS DEMO" : "SMARTASS VST",
-               43, 8, 138, 26, juce::Justification::centredLeft);
+               43, 8, 142, 26, juce::Justification::centredLeft);
 
     if (cachedSnapshot.demoModeActive)
     {
@@ -4331,10 +5025,17 @@ void AIAutoPanAudioProcessorEditor::paint(juce::Graphics& g)
             auto item = navItems.removeFromTop(itemHeight);
             if (i == activeIndex)
             {
-                g.setColour(kAccentCyan.withAlpha(0.16f));
+                juce::ColourGradient navGrad(kAccentCyan.withAlpha(0.20f), static_cast<float>(item.getX()), static_cast<float>(item.getY()),
+                                             kAccentViolet.withAlpha(0.08f), static_cast<float>(item.getRight()), static_cast<float>(item.getBottom()), false);
+                g.setGradientFill(navGrad);
                 g.fillRoundedRectangle(item.toFloat(), 7.0f);
+                g.setColour(kAccentCyan.withAlpha(0.45f));
+                g.drawRoundedRectangle(item.toFloat().reduced(0.5f), 7.0f, 1.0f);
+                g.setColour(kAccentCyan.withAlpha(0.28f));
+                g.fillRoundedRectangle(static_cast<float>(item.getX()) - 1.0f, static_cast<float>(item.getY() + 6), 5.0f,
+                                       static_cast<float>(item.getHeight() - 12), 2.5f);
                 g.setColour(kAccentCyan);
-                g.fillRoundedRectangle(item.getX(), item.getY() + 8, 3.0f,
+                g.fillRoundedRectangle(static_cast<float>(item.getX()), static_cast<float>(item.getY() + 8), 3.0f,
                                        static_cast<float>(item.getHeight() - 16), 1.5f);
             }
             if (i + 1 < itemCount)
@@ -4496,56 +5197,29 @@ void AIAutoPanAudioProcessorEditor::paint(juce::Graphics& g)
                 g.drawEllipse(fx - 5.2f, fy - 5.2f, 10.4f, 10.4f, 1.4f);
             }
         }
-        g.setColour(kAccentGreen.withAlpha(0.85f));
-        g.strokePath(eqPath, juce::PathStrokeType(1.8f));
+        juce::Path eqFill(eqPath);
+        eqFill.lineTo(specRect.getRight() - 10.0f, specRect.getBottom() - 4.0f);
+        eqFill.lineTo(specRect.getX() + 10.0f, specRect.getBottom() - 4.0f);
+        eqFill.closeSubPath();
+        juce::ColourGradient eqGrad(kAccentCyan.withAlpha(0.14f), specRect.getCentreX(), specRect.getY() + 6.0f,
+                                    juce::Colours::transparentBlack, specRect.getCentreX(), specRect.getBottom() - 4.0f, false);
+        g.setGradientFill(eqGrad);
+        g.fillPath(eqFill);
+        g.setColour(kAccentGreen.withAlpha(0.88f));
+        g.strokePath(eqPath, juce::PathStrokeType(1.9f));
 
-        // v42.0 / v45.0: 24-Band Surgical Dynamic Unmasking + Live Frequency-Collision Heatmap Overlay
-        bool anySurg24 = false;
-        int worstClashBand = -1;
-        float worstClashDip = -0.35f;
-        for (int b24 = 0; b24 < aiautopan::kNumBands24; ++b24)
-        {
-            const float d24 = cachedSnapshot.unmask24Db[static_cast<size_t>(b24)];
-            if (std::abs(d24) > 0.15f)
-                anySurg24 = true;
-            if (d24 < worstClashDip)
-            {
-                worstClashDip = d24;
-                worstClashBand = b24;
-            }
-            if (d24 < -0.45f)
-            {
-                const float hx = specRect.getX() + 6.0f + (specRect.getWidth() - 12.0f) * (static_cast<float>(b24) / 23.0f);
-                const float alpha = std::clamp((-d24) / 5.0f * 0.28f, 0.06f, 0.28f);
-                g.setColour(kAccentRose.withAlpha(alpha));
-                g.fillRect(hx - 4.0f, specRect.getY() + 2.0f, 8.0f, specRect.getHeight() - 4.0f);
-            }
-        }
-        if (anySurg24)
-        {
-            juce::Path surgPath;
-            for (int b24 = 0; b24 < aiautopan::kNumBands24; ++b24)
-            {
-                const float fx = specRect.getX() + 6.0f + (specRect.getWidth() - 12.0f) * (static_cast<float>(b24) / 23.0f);
-                const float d24 = std::clamp(cachedSnapshot.unmask24Db[static_cast<size_t>(b24)], -5.5f, 1.8f);
-                const float fy = specRect.getY() + specRect.getHeight() * 0.18f
-                    - (d24 / 5.5f) * (specRect.getHeight() * 0.55f);
-                if (b24 == 0) surgPath.startNewSubPath(fx, fy);
-                else surgPath.lineTo(fx, fy);
-            }
-            g.setColour(kAccentRose.brighter(0.2f));
-            g.strokePath(surgPath, juce::PathStrokeType(1.3f));
-        }
-        if (worstClashBand >= 0 && !cachedSnapshot.masterBusMode)
-        {
-            const float fc = aiautopan::kBand24CenterHz[static_cast<size_t>(worstClashBand)];
-            const juce::String hzTag = (fc >= 1000.0f)
-                ? (juce::String(fc / 1000.0f, 1) + "kHz EQ CUT")
-                : (juce::String(static_cast<int>(std::round(fc))) + "Hz EQ CUT");
-            g.setColour(kWarnAmber);
-            g.setFont(juce::FontOptions(9.0f, juce::Font::bold));
-            g.drawText(hzTag, specRect.reduced(4.0f, 1.0f), juce::Justification::topRight);
-        }
+        // Modular Before/After 8-band spectrum contour + 24-band surgical dynamic unmasking GR heatmap
+        aiautopan::ui::drawBeforeAfterSpectrumTrace(
+            g, specRect, cachedSnapshot.features.bandEnergies,
+            cachedSnapshot.unmaskBandGainsDb, kAccentCyan);
+        aiautopan::ui::drawSurgicalMaskingHeatmap(
+            g, specRect, cachedSnapshot.unmask24Db,
+            cachedSnapshot.masterBusMode, kAccentRose, kWarnAmber);
+        aiautopan::ui::drawSurgicalBandPins(
+            g, specRect, audioProcessor.getSurgicalBandExclusions(), kWarnAmber);
+        aiautopan::ui::drawPairwiseSidechainBankOverlay(
+            g, specRect, cachedSnapshot.pairwiseScCenterHz,
+            cachedSnapshot.pairwiseScQ, cachedSnapshot.pairwiseScGrDb, kAccentCyan);
     }
 
     inner.removeFromTop(6.0f);
@@ -4555,8 +5229,10 @@ void AIAutoPanAudioProcessorEditor::paint(juce::Graphics& g)
     g.setColour(kTextMuted);
     g.setFont(juce::FontOptions(10.5f, juce::Font::bold));
     const juce::String grLabel = cachedSnapshot.masterBusMode ? "GLUE " : "SC ";
-    g.drawText(grLabel + juce::String(cachedSnapshot.sidechainGrDb, 1) + " | COMP(pre) " + juce::String(cachedSnapshot.aiCompGrDb, 1) + " dB",
-               scRow.removeFromLeft(195.0f), juce::Justification::centredLeft);
+    g.drawText(grLabel + juce::String(cachedSnapshot.sidechainGrDb, 1)
+               + " | C " + juce::String(cachedSnapshot.aiCompGrDb, 1)
+               + " | R " + juce::String(static_cast<int>(std::round(cachedSnapshot.grooveScReleaseMs))) + "ms",
+               scRow.removeFromLeft(205.0f), juce::Justification::centredLeft);
     g.setColour(kAccentCyan);
     g.drawText("HARSH: " + juce::String(cachedSnapshot.resonanceDipDb, 1) + " dB",
                scRow, juce::Justification::centredRight);
@@ -4628,14 +5304,17 @@ void AIAutoPanAudioProcessorEditor::paint(juce::Graphics& g)
     g.drawRoundedRectangle(docBox, 6.0f, 1.0f);
 
     auto docInner = docBox.reduced(7.0f, 4.0f);
-    g.setFont(juce::FontOptions(11.5f));
-    for (size_t i = 0; i < std::min<size_t>(3, cachedSnapshot.mixDoctorAlerts.size()); ++i)
+    g.setFont(juce::FontOptions(11.0f));
+    const size_t alertCount = std::min<size_t>(2, cachedSnapshot.mixDoctorAlerts.size());
+    const float rowH = alertCount <= 1 ? docInner.getHeight() : (docInner.getHeight() * 0.5f);
+    for (size_t i = 0; i < alertCount; ++i)
     {
         const juce::String alert(cachedSnapshot.mixDoctorAlerts[i]);
         const bool healthy = alert.containsIgnoreCase("healthy") || alert.startsWithIgnoreCase("OK:");
         g.setColour(healthy ? kAccentGreen : kWarnAmber);
-        g.drawText((healthy ? "• " : "! ") + alert,
-                   docInner.removeFromTop(17.0f), juce::Justification::centredLeft, true);
+        g.drawFittedText((healthy ? "• " : "! ") + alert,
+                         docInner.removeFromTop(rowH).toNearestInt(),
+                         juce::Justification::centredLeft, 2, 0.90f);
     }
 
     inner.removeFromTop(6.0f);
@@ -4679,11 +5358,26 @@ void AIAutoPanAudioProcessorEditor::paint(juce::Graphics& g)
             g.setColour(juce::Colour(0xFF0A0F1A));
             g.fillRoundedRectangle(cell, 3.0f);
             const float lvl = std::clamp(cachedSnapshot.stemGroupLevels[static_cast<size_t>(s)], 0.0f, 1.0f);
-            if (lvl > 0.02f)
+            float& peakHold = stemGroupPeaks[static_cast<size_t>(s)];
+            peakHold = std::max(lvl, peakHold * 0.94f);
+            const auto barCol = kAccentCyan.interpolatedWith(kAccentViolet, static_cast<float>(s) * 0.22f);
+            constexpr int kSegments = 6;
+            const float segGap = 1.5f;
+            const float segW = (cell.getWidth() - 2.0f - segGap * (kSegments - 1)) / static_cast<float>(kSegments);
+            const int litCount = static_cast<int>(std::ceil(lvl * static_cast<float>(kSegments)));
+            for (int seg = 0; seg < kSegments; ++seg)
             {
-                g.setColour(kAccentCyan.interpolatedWith(kAccentViolet, static_cast<float>(s) * 0.22f));
-                g.fillRoundedRectangle(cell.getX() + 1.0f, cell.getY() + 1.0f,
-                                       lvl * (cell.getWidth() - 2.0f), cell.getHeight() - 2.0f, 2.5f);
+                const float sx = cell.getX() + 1.0f + static_cast<float>(seg) * (segW + segGap);
+                const bool lit = (lvl > 0.02f && seg < litCount);
+                g.setColour(lit ? barCol.withAlpha(seg == litCount - 1 ? 1.0f : 0.82f)
+                                : juce::Colour(0xFF171E28));
+                g.fillRoundedRectangle(sx, cell.getY() + 1.5f, segW, cell.getHeight() - 3.0f, 1.5f);
+            }
+            if (peakHold > 0.04f)
+            {
+                const float px = cell.getX() + 1.0f + peakHold * (cell.getWidth() - 3.0f);
+                g.setColour(juce::Colours::white.withAlpha(0.75f));
+                g.drawLine(px, cell.getY() + 1.5f, px, cell.getBottom() - 1.5f, 1.3f);
             }
         }
     }
@@ -4889,8 +5583,37 @@ void AIAutoPanAudioProcessorEditor::resized()
     rowBot.removeFromRight(headerGap);
     mixMasterModeBtn.setBounds(rowBot.removeFromRight(compactHeader ? 84 : 94));
 
-    // Footer bar (28px tall) -> right-aligned Delta + Remote Mixer + Buy Here (Demo only) + Revolut.Me donation button
+    // Footer bar (28px tall) -> left quick-actions (Verify / Compare / Revert) + right-aligned Delta + Remote Mixer + Buy Here + Donate
     auto footerArea = area.removeFromBottom(28).reduced(14, 3);
+    verifyRenderQuickBtn.setVisible(footerArea.getWidth() >= 620);
+    compareRenderQuickBtn.setVisible(footerArea.getWidth() >= 700);
+    if (verifyRenderQuickBtn.isVisible())
+    {
+        verifyRenderQuickBtn.setBounds(footerArea.removeFromLeft(58));
+        footerArea.removeFromLeft(6);
+    }
+    if (compareRenderQuickBtn.isVisible())
+    {
+        compareRenderQuickBtn.setBounds(footerArea.removeFromLeft(68));
+        footerArea.removeFromLeft(6);
+    }
+    if (revertProposalQuickBtn.isVisible() && footerArea.getWidth() >= 540)
+    {
+        revertProposalQuickBtn.setBounds(footerArea.removeFromLeft(58));
+        footerArea.removeFromLeft(6);
+    }
+    aiPromptQuickBtn.setVisible(footerArea.getWidth() >= 480);
+    if (aiPromptQuickBtn.isVisible())
+    {
+        aiPromptQuickBtn.setBounds(footerArea.removeFromLeft(74));
+        footerArea.removeFromLeft(6);
+    }
+    refineMasterQuickBtn.setVisible(cachedSnapshot.masterBusMode && footerArea.getWidth() >= 440);
+    if (refineMasterQuickBtn.isVisible())
+    {
+        refineMasterQuickBtn.setBounds(footerArea.removeFromLeft(62));
+        footerArea.removeFromLeft(6);
+    }
     donateButton.setBounds(footerArea.removeFromRight(158));
     if (cachedSnapshot.demoModeActive)
     {
@@ -4915,6 +5638,7 @@ void AIAutoPanAudioProcessorEditor::resized()
     standaloneLoopBtn.setVisible(showStBar);
     standaloneSeekSlider.setVisible(showStBar);
     standaloneRecBtn.setVisible(showStBar);
+    standaloneKeyTempoRect = {};
     if (showStBar)
     {
         auto stBar = area.removeFromBottom(28).reduced(14, 3);
@@ -4927,6 +5651,11 @@ void AIAutoPanAudioProcessorEditor::resized()
         standaloneSeekSlider.setBounds(stBar.removeFromLeft(220));
         stBar.removeFromRight(6);
         standaloneRecBtn.setBounds(stBar.removeFromRight(84));
+        stBar.removeFromRight(6);
+        if (stBar.getWidth() >= 110)
+            standaloneKeyTempoRect = stBar.removeFromRight(126);
+        if (cachedSnapshot.keyTempoSummary.isNotEmpty())
+            standaloneSeekSlider.setTooltip("Song Key & Tempo: " + cachedSnapshot.keyTempoSummary);
     }
 
     // Main workspace, section rail, and bottom control deck
@@ -5164,7 +5893,7 @@ void AIAutoPanAudioProcessorEditor::resized()
         if (showMotionSync)
         {
             auto col = nextColumn();
-            motionDepthLabel.setVisible(showMotionAmount);
+            motionDepthLabel.setVisible(true);
             motionDepthSlider.setVisible(showMotionAmount);
             motionSyncBox.setVisible(true);
             if (showMotionAmount)
@@ -5176,7 +5905,9 @@ void AIAutoPanAudioProcessorEditor::resized()
             }
             else
             {
-                motionSyncBox.setBounds(col.withHeight(24).withY(col.getCentreY() - 12).reduced(10, 0));
+                motionDepthLabel.setText("MOTION SYNC", juce::dontSendNotification);
+                motionDepthLabel.setBounds(col.removeFromTop(20));
+                motionSyncBox.setBounds(col.withHeight(26).withY(col.getCentreY() - 13).reduced(10, 0));
             }
         }
         if (showDepthSettings)
@@ -5330,2179 +6061,3 @@ void AIAutoPanAudioProcessorEditor::resized()
     }
 }
 
-AIAutoPanAudioProcessorEditor::DemoExpiredOverlay::DemoExpiredOverlay(AIAutoPanAudioProcessorEditor& owner)
-    : editor(owner)
-{
-    buyButton.setColour(juce::TextButton::buttonColourId, juce::Colour(0xFF1E3A5F));
-    buyButton.setColour(juce::TextButton::textColourOffId, kWarnAmber);
-    buyButton.onClick = []() { AIAutoPanAudioProcessorEditor::openBuyHereLink(); };
-    addAndMakeVisible(buyButton);
-
-    activateKeyButton.setColour(juce::TextButton::buttonColourId, juce::Colour(0xFF14382A));
-    activateKeyButton.setColour(juce::TextButton::textColourOffId, kAccentGreen);
-    activateKeyButton.onClick = [this]() { editor.showLicenseActivationDialog(); };
-    addAndMakeVisible(activateKeyButton);
-}
-
-void AIAutoPanAudioProcessorEditor::DemoExpiredOverlay::resized()
-{
-    auto card = getLocalBounds().withSizeKeepingCentre(540, 265);
-    auto btnRow = card.reduced(28, 22).removeFromBottom(38);
-    buyButton.setBounds(btnRow.removeFromLeft(232));
-    btnRow.removeFromLeft(16);
-    activateKeyButton.setBounds(btnRow);
-}
-
-void AIAutoPanAudioProcessorEditor::DemoExpiredOverlay::paint(juce::Graphics& g)
-{
-    g.fillAll(kBgDark.withAlpha(0.94f));
-
-    auto card = getLocalBounds().toFloat().withSizeKeepingCentre(540.0f, 265.0f);
-    g.setColour(juce::Colour(0xFF11192C));
-    g.fillRoundedRectangle(card, 14.0f);
-    g.setColour(kAccentRose);
-    g.drawRoundedRectangle(card.reduced(1.0f), 14.0f, 2.0f);
-
-    auto inner = card.reduced(28.0f, 22.0f);
-    g.setColour(kAccentRose);
-    g.setFont(juce::FontOptions(24.0f, juce::Font::bold));
-    g.drawText("14-DAY DEMO EXPIRED", inner.removeFromTop(34.0f), juce::Justification::centred);
-
-    inner.removeFromTop(10.0f);
-    g.setColour(kTextPrimary);
-    g.setFont(juce::FontOptions(15.0f));
-    g.drawFittedText("Your 14-day trial of Smartass VST Demo has ended.\nAudio processing is completely disabled.",
-                     inner.removeFromTop(50.0f).toNearestInt(), juce::Justification::centred, 3);
-
-    inner.removeFromTop(8.0f);
-    g.setColour(kTextMuted);
-    g.setFont(juce::FontOptions(13.0f, juce::Font::bold));
-    g.drawText("Buy or paste your license key from https://grouvya.site/#apps",
-               inner.removeFromTop(24.0f), juce::Justification::centred);
-}
-
-// ============================================================================
-// Offline Ed25519 License Key Activation Modal Overlay
-// ============================================================================
-AIAutoPanAudioProcessorEditor::LicenseActivationOverlay::LicenseActivationOverlay(AIAutoPanAudioProcessorEditor& owner)
-    : editor(owner)
-{
-    keyInput.setMultiLine(false);
-    keyInput.setTextToShowWhenEmpty("SMRT1-...", kTextMuted);
-    keyInput.setColour(juce::TextEditor::backgroundColourId, juce::Colour(0xFF0A0F1A));
-    keyInput.setColour(juce::TextEditor::textColourId, kAccentCyan);
-    keyInput.setColour(juce::TextEditor::outlineColourId, kPanelBorder);
-    keyInput.onReturnKey = [this]() { activateBtn.triggerClick(); };
-    addAndMakeVisible(keyInput);
-
-    statusLabel.setText("Paste your offline Ed25519 license key (SMRT1-...):", juce::dontSendNotification);
-    statusLabel.setColour(juce::Label::textColourId, kTextPrimary);
-    statusLabel.setJustificationType(juce::Justification::centred);
-    addAndMakeVisible(statusLabel);
-
-    pasteBtn.setColour(juce::TextButton::buttonColourId, juce::Colour(0xFF163A56));
-    pasteBtn.setColour(juce::TextButton::textColourOffId, kAccentCyan);
-    pasteBtn.onClick = [this]() {
-        const auto clip = juce::SystemClipboard::getTextFromClipboard();
-        if (clip.isNotEmpty())
-        {
-            keyInput.setText(clip, juce::dontSendNotification);
-            keyInput.grabKeyboardFocus();
-        }
-    };
-    addAndMakeVisible(pasteBtn);
-
-    activateBtn.setColour(juce::TextButton::buttonColourId, juce::Colour(0xFF14382A));
-    activateBtn.setColour(juce::TextButton::textColourOffId, kAccentGreen);
-    activateBtn.onClick = [this]() {
-        if (editor.audioProcessor.activateDemoLicenseKey(keyInput.getText()))
-        {
-            setVisible(false);
-            editor.demoExpiredOverlay.setVisible(false);
-            editor.cachedSnapshot = editor.audioProcessor.getUIStateSnapshot();
-            editor.buyHereButton.setVisible(false);
-            editor.resized();
-            editor.repaint();
-        }
-        else
-        {
-            statusLabel.setText("Invalid license key! Use Paste or verify SMRT1-... key.", juce::dontSendNotification);
-            statusLabel.setColour(juce::Label::textColourId, kAccentRose);
-        }
-    };
-    addAndMakeVisible(activateBtn);
-
-    buyBtn.setColour(juce::TextButton::buttonColourId, juce::Colour(0xFF1E3A5F));
-    buyBtn.setColour(juce::TextButton::textColourOffId, kWarnAmber);
-    buyBtn.onClick = []() { AIAutoPanAudioProcessorEditor::openBuyHereLink(); };
-    addAndMakeVisible(buyBtn);
-
-    closeBtn.onClick = [this]() { setVisible(false); };
-    addAndMakeVisible(closeBtn);
-}
-
-void AIAutoPanAudioProcessorEditor::LicenseActivationOverlay::paint(juce::Graphics& g)
-{
-    g.fillAll(kBgDark.withAlpha(0.90f));
-    auto card = getLocalBounds().toFloat().withSizeKeepingCentre(580.0f, 250.0f);
-    g.setColour(juce::Colour(0xFF11192C));
-    g.fillRoundedRectangle(card, 14.0f);
-    g.setColour(kAccentCyan);
-    g.drawRoundedRectangle(card.reduced(1.0f), 14.0f, 1.6f);
-
-    auto titleRect = card.reduced(24.0f, 18.0f).removeFromTop(30.0f);
-    g.setColour(kAccentCyan);
-    g.setFont(juce::FontOptions(20.0f, juce::Font::bold));
-    g.drawText("ACTIVATE SMARTASS VST FULL LICENSE", titleRect, juce::Justification::centred);
-}
-
-void AIAutoPanAudioProcessorEditor::LicenseActivationOverlay::resized()
-{
-    auto card = getLocalBounds().withSizeKeepingCentre(580, 250).reduced(28, 22);
-    card.removeFromTop(42);
-    statusLabel.setBounds(card.removeFromTop(26));
-    card.removeFromTop(10);
-    auto inputRow = card.removeFromTop(36);
-    pasteBtn.setBounds(inputRow.removeFromRight(84));
-    inputRow.removeFromRight(8);
-    keyInput.setBounds(inputRow);
-    card.removeFromTop(22);
-    auto btnRow = card.removeFromTop(36);
-    activateBtn.setBounds(btnRow.removeFromLeft(180));
-    btnRow.removeFromLeft(12);
-    buyBtn.setBounds(btnRow.removeFromLeft(200));
-    btnRow.removeFromLeft(12);
-    closeBtn.setBounds(btnRow);
-}
-
-// ============================================================================
-// All-Tracks Remote Mixer Overlay (Control Every Linked DAW Channel in One Window)
-// ============================================================================
-AIAutoPanAudioProcessorEditor::RemoteMixerOverlay::RemoteMixerOverlay(AIAutoPanAudioProcessorEditor& owner)
-    : editor(owner)
-{
-    juce::StringArray roleNames;
-    roleNames.add("Role: Auto (AI)");
-    for (int r = 0; r < static_cast<int>(aiautopan::InstrumentRole::Count); ++r)
-        roleNames.add(juce::String("Role: ") + aiautopan::getRoleProfile(static_cast<aiautopan::InstrumentRole>(r)).name);
-
-    for (int i = 0; i < kMaxRows; ++i)
-    {
-        auto& row = rows[static_cast<size_t>(i)];
-        row.nameLabel.setFont(juce::FontOptions(12.5f, juce::Font::bold));
-        row.nameLabel.setColour(juce::Label::textColourId, kTextPrimary);
-        addChildComponent(row.nameLabel);
-
-        row.roleBox.addItemList(roleNames, 1);
-        row.roleBox.onChange = [this, i]() {
-            if (updatingFromSnapshot) return;
-            const auto& r = rows[static_cast<size_t>(i)];
-            if (r.instanceId == 0) return;
-            aiautopan::RemoteTrackCommand cmd;
-            cmd.targetInstanceId = r.instanceId;
-            cmd.roleOverride = std::max(0, r.roleBox.getSelectedItemIndex());
-            editor.audioProcessor.sendRemoteTrackCommand(cmd);
-        };
-        addChildComponent(row.roleBox);
-
-        row.priorityBox.addItemList({ "Pri: Auto", "Pri: Hero", "Pri: Normal", "Pri: Support" }, 1);
-        row.priorityBox.onChange = [this, i]() {
-            if (updatingFromSnapshot) return;
-            const auto& r = rows[static_cast<size_t>(i)];
-            if (r.instanceId == 0) return;
-            aiautopan::RemoteTrackCommand cmd;
-            cmd.targetInstanceId = r.instanceId;
-            cmd.userPriority = std::max(0, r.priorityBox.getSelectedItemIndex());
-            editor.audioProcessor.sendRemoteTrackCommand(cmd);
-        };
-        addChildComponent(row.priorityBox);
-
-        row.panSlider.setSliderStyle(juce::Slider::LinearHorizontal);
-        row.panSlider.setRange(-100.0, 100.0, 1.0);
-        row.panSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 52, 22);
-        row.panSlider.setTextValueSuffix("%");
-        row.panSlider.onValueChange = [this, i]() {
-            if (updatingFromSnapshot) return;
-            const auto& r = rows[static_cast<size_t>(i)];
-            if (r.instanceId == 0) return;
-            aiautopan::RemoteTrackCommand cmd;
-            cmd.targetInstanceId = r.instanceId;
-            cmd.setPan = 1;
-            cmd.pan = static_cast<float>(r.panSlider.getValue() * 0.01);
-            editor.audioProcessor.sendRemoteTrackCommand(cmd);
-        };
-        addChildComponent(row.panSlider);
-
-        row.gainSlider.setSliderStyle(juce::Slider::LinearHorizontal);
-        row.gainSlider.setRange(-12.0, 12.0, 0.1);
-        row.gainSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 58, 22);
-        row.gainSlider.setTextValueSuffix(" dB");
-        row.gainSlider.onValueChange = [this, i]() {
-            if (updatingFromSnapshot) return;
-            const auto& r = rows[static_cast<size_t>(i)];
-            if (r.instanceId == 0) return;
-            aiautopan::RemoteTrackCommand cmd;
-            cmd.targetInstanceId = r.instanceId;
-            cmd.setGain = 1;
-            cmd.gainTrimDb = static_cast<float>(r.gainSlider.getValue());
-            editor.audioProcessor.sendRemoteTrackCommand(cmd);
-        };
-        addChildComponent(row.gainSlider);
-
-        row.activeToggle.setToggleState(true, juce::dontSendNotification);
-        row.activeToggle.onClick = [this, i]() {
-            if (updatingFromSnapshot) return;
-            const auto& r = rows[static_cast<size_t>(i)];
-            if (r.instanceId == 0) return;
-            aiautopan::RemoteTrackCommand cmd;
-            cmd.targetInstanceId = r.instanceId;
-            cmd.bypassed = r.activeToggle.getToggleState() ? 0 : 1;
-            editor.audioProcessor.sendRemoteTrackCommand(cmd);
-        };
-        addChildComponent(row.activeToggle);
-
-        row.soloBtn.setClickingTogglesState(true);
-        row.soloBtn.onClick = [this, i]() {
-            if (updatingFromSnapshot) return;
-            const auto& r = rows[static_cast<size_t>(i)];
-            if (r.instanceId == 0) return;
-            aiautopan::RemoteTrackCommand cmd;
-            cmd.targetInstanceId = r.instanceId;
-            cmd.solo = r.soloBtn.getToggleState() ? 1 : 0;
-            editor.audioProcessor.sendRemoteTrackCommand(cmd);
-        };
-        addChildComponent(row.soloBtn);
-
-        row.muteBtn.setClickingTogglesState(true);
-        row.muteBtn.onClick = [this, i]() {
-            if (updatingFromSnapshot) return;
-            const auto& r = rows[static_cast<size_t>(i)];
-            if (r.instanceId == 0) return;
-            aiautopan::RemoteTrackCommand cmd;
-            cmd.targetInstanceId = r.instanceId;
-            cmd.mute = r.muteBtn.getToggleState() ? 1 : 0;
-            editor.audioProcessor.sendRemoteTrackCommand(cmd);
-        };
-        addChildComponent(row.muteBtn);
-    }
-
-    soloClashBtn.setColour(juce::TextButton::buttonColourId, juce::Colour(0xFF3E2A12));
-    soloClashBtn.setColour(juce::TextButton::textColourOffId, kWarnAmber);
-    soloClashBtn.onClick = [this]() { editor.audioProcessor.soloTopClashingPair(); };
-    addAndMakeVisible(soloClashBtn);
-
-    clearSmBtn.onClick = [this]() { editor.audioProcessor.clearAllSolosAndMutes(); };
-    addAndMakeVisible(clearSmBtn);
-
-    prevPageBtn.onClick = [this]() {
-        pageOffset = std::max(0, pageOffset - kMaxRows);
-        refreshTracks(editor.cachedSnapshot.allTracks, editor.cachedSnapshot.selfId);
-    };
-    addAndMakeVisible(prevPageBtn);
-
-    nextPageBtn.onClick = [this]() {
-        if (pageOffset + kMaxRows < totalTrackCount)
-            pageOffset += kMaxRows;
-        refreshTracks(editor.cachedSnapshot.allTracks, editor.cachedSnapshot.selfId);
-    };
-    addAndMakeVisible(nextPageBtn);
-
-    aiMixAllBtn.onClick = [this]() { editor.startOrReviewMasterMix(); };
-    addAndMakeVisible(aiMixAllBtn);
-
-    undoBtn.onClick = [this]() { editor.confirmLinkedUndo(false); };
-    addAndMakeVisible(undoBtn);
-
-    redoBtn.onClick = [this]() { editor.confirmLinkedUndo(true); };
-    addAndMakeVisible(redoBtn);
-
-    closeBtn.onClick = [this]() { setVisible(false); };
-    addAndMakeVisible(closeBtn);
-}
-
-void AIAutoPanAudioProcessorEditor::RemoteMixerOverlay::refreshTracks(
-    const std::vector<aiautopan::MixTrackSnapshot>& tracks,
-    uint64_t selfId)
-{
-    updatingFromSnapshot = true;
-    totalTrackCount = static_cast<int>(tracks.size());
-    if (pageOffset >= totalTrackCount)
-        pageOffset = 0;
-
-    visibleRowCount = std::clamp(totalTrackCount - pageOffset, 0, kMaxRows);
-    for (int i = 0; i < kMaxRows; ++i)
-    {
-        auto& row = rows[static_cast<size_t>(i)];
-        const bool show = (i < visibleRowCount);
-        row.nameLabel.setVisible(show);
-        row.roleBox.setVisible(show);
-        row.priorityBox.setVisible(show);
-        row.panSlider.setVisible(show);
-        row.gainSlider.setVisible(show);
-        row.soloBtn.setVisible(show);
-        row.muteBtn.setVisible(show);
-        row.activeToggle.setVisible(show);
-        if (!show)
-        {
-            row.instanceId = 0;
-            continue;
-        }
-
-        const auto& t = tracks[static_cast<size_t>(pageOffset + i)];
-        row.instanceId = t.instanceId;
-        const juce::String prefix = (t.instanceId == selfId) ? "* " : "  ";
-        const juce::String lufsTxt = (t.shortTermLufs > -55.0f)
-            ? ("  (" + juce::String(t.shortTermLufs, 1) + " LUFS)")
-            : "  (Idle)";
-        row.nameLabel.setText(prefix + juce::String(t.trackName).substring(0, 15) + lufsTxt, juce::dontSendNotification);
-        row.nameLabel.setColour(juce::Label::textColourId, (t.instanceId == selfId) ? kAccentCyan : kTextPrimary);
-
-        if (!row.roleBox.isPopupActive())
-            row.roleBox.setSelectedItemIndex(static_cast<int>(t.role) + 1, juce::dontSendNotification);
-        if (!row.priorityBox.isPopupActive())
-            row.priorityBox.setSelectedItemIndex(std::clamp(t.userPriority, 0, 3), juce::dontSendNotification);
-        if (!row.panSlider.isMouseButtonDown())
-            row.panSlider.setValue(static_cast<double>(t.currentPan) * 100.0, juce::dontSendNotification);
-        if (!row.gainSlider.isMouseButtonDown())
-            row.gainSlider.setValue(static_cast<double>(t.autoGainDb), juce::dontSendNotification);
-        row.soloBtn.setToggleState(t.soloActive, juce::dontSendNotification);
-        row.soloBtn.setColour(juce::TextButton::buttonColourId, t.soloActive ? juce::Colour(0xFF78350F) : juce::Colour(0xFF1E293B));
-        row.muteBtn.setToggleState(t.muteActive, juce::dontSendNotification);
-        row.muteBtn.setColour(juce::TextButton::buttonColourId, t.muteActive ? juce::Colour(0xFF7F1D1D) : juce::Colour(0xFF1E293B));
-    }
-
-    prevPageBtn.setEnabled(pageOffset > 0);
-    nextPageBtn.setEnabled(pageOffset + kMaxRows < totalTrackCount);
-    undoBtn.setEnabled(editor.cachedSnapshot.canUndo);
-    redoBtn.setEnabled(editor.cachedSnapshot.canRedo);
-    aiMixAllBtn.setButtonText(editor.cachedSnapshot.hasPendingMixReview
-        ? "Review Mix"
-        : (editor.cachedSnapshot.isMasterListening
-        ? "Stop & Review"
-        : (editor.cachedSnapshot.autoMixDynamicMode ? "Dyn Mix All" : "AI Mix All")));
-    updatingFromSnapshot = false;
-    resized();
-    repaint();
-}
-
-void AIAutoPanAudioProcessorEditor::RemoteMixerOverlay::paint(juce::Graphics& g)
-{
-    g.fillAll(kBgDark.withAlpha(0.92f));
-    auto card = getLocalBounds().reduced(36, 34).toFloat();
-    g.setColour(juce::Colour(0xFF0F172A));
-    g.fillRoundedRectangle(card, 12.0f);
-    g.setColour(kPanelBorder);
-    g.drawRoundedRectangle(card.reduced(0.5f), 12.0f, 1.4f);
-
-    auto inner = card.reduced(22.0f, 16.0f);
-    auto hdr = inner.removeFromTop(30.0f);
-    const int totalPages = std::max(1, (totalTrackCount + kMaxRows - 1) / kMaxRows);
-    const int curPage = (pageOffset / kMaxRows) + 1;
-    const juce::String pageTxt = (totalPages > 1)
-        ? ("  -  Pg " + juce::String(curPage) + "/" + juce::String(totalPages))
-        : "";
-    const float titleW = std::max(180.0f, hdr.getWidth() - 674.0f);
-    g.setColour(kAccentCyan);
-    g.setFont(juce::FontOptions(17.0f, juce::Font::bold));
-    g.drawText("REMOTE MIXER  (" + juce::String(totalTrackCount) + " TRACKS" + pageTxt + ")",
-               hdr.removeFromLeft(titleW), juce::Justification::centredLeft, true);
-
-    inner.removeFromTop(8.0f);
-    auto colHdr = inner.removeFromTop(20.0f);
-    g.setColour(kTextMuted);
-    g.setFont(juce::FontOptions(11.0f, juce::Font::bold));
-    g.drawText("TRACK & LIVE LUFS", colHdr.removeFromLeft(210.0f), juce::Justification::centredLeft);
-    colHdr.removeFromLeft(8.0f);
-    g.drawText("INSTRUMENT ROLE", colHdr.removeFromLeft(185.0f), juce::Justification::centredLeft);
-    colHdr.removeFromLeft(8.0f);
-    g.drawText("PRIORITY", colHdr.removeFromLeft(112.0f), juce::Justification::centredLeft);
-    colHdr.removeFromLeft(10.0f);
-    g.drawText("STEREO PAN (L / R)", colHdr.removeFromLeft(200.0f), juce::Justification::centred);
-    colHdr.removeFromLeft(8.0f);
-    g.drawText("GAIN TRIM (dB)", colHdr.removeFromLeft(200.0f), juce::Justification::centred);
-    colHdr.removeFromLeft(8.0f);
-    g.drawText("S / M / AI", colHdr, juce::Justification::centredLeft);
-}
-
-void AIAutoPanAudioProcessorEditor::RemoteMixerOverlay::resized()
-{
-    auto card = getLocalBounds().reduced(36, 34).reduced(22, 16);
-    auto topBar = card.removeFromTop(30);
-    closeBtn.setBounds(topBar.removeFromRight(100));
-    topBar.removeFromRight(6);
-    redoBtn.setBounds(topBar.removeFromRight(58));
-    topBar.removeFromRight(4);
-    undoBtn.setBounds(topBar.removeFromRight(58));
-    topBar.removeFromRight(6);
-    aiMixAllBtn.setBounds(topBar.removeFromRight(98));
-    topBar.removeFromRight(6);
-    clearSmBtn.setBounds(topBar.removeFromRight(76));
-    topBar.removeFromRight(6);
-    soloClashBtn.setBounds(topBar.removeFromRight(112));
-    topBar.removeFromRight(8);
-    nextPageBtn.setBounds(topBar.removeFromRight(62));
-    topBar.removeFromRight(4);
-    prevPageBtn.setBounds(topBar.removeFromRight(62));
-
-    card.removeFromTop(8 + 20 + 6);
-    for (int i = 0; i < visibleRowCount; ++i)
-    {
-        auto rArea = card.removeFromTop(36);
-        card.removeFromTop(6);
-        auto& row = rows[static_cast<size_t>(i)];
-        row.nameLabel.setBounds(rArea.removeFromLeft(210));
-        rArea.removeFromLeft(8);
-        row.roleBox.setBounds(rArea.removeFromLeft(185).reduced(0, 3));
-        rArea.removeFromLeft(8);
-        row.priorityBox.setBounds(rArea.removeFromLeft(112).reduced(0, 3));
-        rArea.removeFromLeft(10);
-        row.panSlider.setBounds(rArea.removeFromLeft(200));
-        rArea.removeFromLeft(8);
-        row.gainSlider.setBounds(rArea.removeFromLeft(200));
-        rArea.removeFromLeft(8);
-        row.soloBtn.setBounds(rArea.removeFromLeft(28).reduced(0, 3));
-        rArea.removeFromLeft(4);
-        row.muteBtn.setBounds(rArea.removeFromLeft(28).reduced(0, 3));
-        rArea.removeFromLeft(6);
-        row.activeToggle.setBounds(rArea.removeFromLeft(50));
-    }
-}
-
-// ============================================================================
-// v44.0 Searchable In-App Preset Browser Overlay with Favorites
-// ============================================================================
-namespace
-{
-juce::File getSmartassFavoritesFile()
-{
-    return juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
-        .getChildFile("Grouvya")
-        .getChildFile("SmartassVST")
-        .getChildFile("favorites.cfg");
-}
-} // namespace
-
-AIAutoPanAudioProcessorEditor::PresetBrowserOverlay::PresetBrowserOverlay(AIAutoPanAudioProcessorEditor& owner)
-    : editor(owner)
-{
-    searchBox.setMultiLine(false);
-    searchBox.setTextToShowWhenEmpty("Search presets by name, genre, or scenario...", kTextMuted);
-    searchBox.setColour(juce::TextEditor::backgroundColourId, juce::Colour(0xFF0A0F1A));
-    searchBox.setColour(juce::TextEditor::textColourId, kAccentCyan);
-    searchBox.setColour(juce::TextEditor::outlineColourId, kPanelBorder);
-    searchBox.onTextChange = [this]() {
-        pageOffset = 0;
-        refreshList();
-    };
-    searchBox.onEscapeKey = [this]() { setVisible(false); };
-    addAndMakeVisible(searchBox);
-
-    for (int c = 0; c < static_cast<int>(catButtons.size()); ++c)
-    {
-        auto& btn = catButtons[static_cast<size_t>(c)];
-        btn.onClick = [this, c]() {
-            activeCategory = c;
-            pageOffset = 0;
-            refreshList();
-        };
-        addAndMakeVisible(btn);
-    }
-
-    for (int i = 0; i < kRowsPerPage; ++i)
-    {
-        auto& row = rows[static_cast<size_t>(i)];
-        row.favBtn.onClick = [this, i]() {
-            const int idx = rows[static_cast<size_t>(i)].entryIdx;
-            if (idx < 0 || idx >= static_cast<int>(allEntries.size()))
-                return;
-            const auto& id = allEntries[static_cast<size_t>(idx)].id;
-            if (favoriteIds.contains(id))
-                favoriteIds.removeString(id);
-            else
-                favoriteIds.addIfNotAlreadyThere(id);
-            saveFavorites();
-            refreshList();
-        };
-        addChildComponent(row.favBtn);
-
-        row.titleLabel.setFont(juce::FontOptions(13.5f, juce::Font::bold));
-        row.titleLabel.setColour(juce::Label::textColourId, kTextPrimary);
-        addChildComponent(row.titleLabel);
-
-        row.catLabel.setFont(juce::FontOptions(11.5f, juce::Font::bold));
-        row.catLabel.setColour(juce::Label::textColourId, kAccentCyan);
-        row.catLabel.setJustificationType(juce::Justification::centredLeft);
-        addChildComponent(row.catLabel);
-
-        row.loadBtn.setColour(juce::TextButton::buttonColourId, juce::Colour(0xFF14382A));
-        row.loadBtn.setColour(juce::TextButton::textColourOffId, kAccentGreen);
-        row.loadBtn.onClick = [this, i]() {
-            const int idx = rows[static_cast<size_t>(i)].entryIdx;
-            if (idx < 0 || idx >= static_cast<int>(allEntries.size()))
-                return;
-            const auto& entry = allEntries[static_cast<size_t>(idx)];
-            if (entry.factoryIdx >= 100)
-                editor.audioProcessor.applyIconicSoundProfile(entry.factoryIdx - 100);
-            else if (entry.factoryIdx >= 0)
-                editor.audioProcessor.applyFactoryScenarioPreset(entry.factoryIdx);
-            else if (entry.userFile.existsAsFile())
-                editor.audioProcessor.loadPresetFromFile(entry.userFile);
-            setVisible(false);
-        };
-        addChildComponent(row.loadBtn);
-    }
-
-    prevBtn.onClick = [this]() {
-        pageOffset = std::max(0, pageOffset - kRowsPerPage);
-        refreshList();
-    };
-    addAndMakeVisible(prevBtn);
-
-    nextBtn.onClick = [this]() {
-        if (pageOffset + kRowsPerPage < static_cast<int>(filteredIndices.size()))
-        {
-            pageOffset += kRowsPerPage;
-            refreshList();
-        }
-    };
-    addAndMakeVisible(nextBtn);
-
-    saveNewBtn.setColour(juce::TextButton::buttonColourId, juce::Colour(0xFF163A56));
-    saveNewBtn.setColour(juce::TextButton::textColourOffId, kAccentCyan);
-    saveNewBtn.onClick = [this]() {
-        setVisible(false);
-        editor.openSavePresetChooser();
-    };
-    addAndMakeVisible(saveNewBtn);
-
-    closeBtn.onClick = [this]() { setVisible(false); };
-    addAndMakeVisible(closeBtn);
-
-    loadFavorites();
-}
-
-void AIAutoPanAudioProcessorEditor::PresetBrowserOverlay::loadFavorites()
-{
-    favoriteIds.clear();
-    const auto f = getSmartassFavoritesFile();
-    if (!f.existsAsFile())
-        return;
-
-    juce::StringArray lines;
-    f.readLines(lines);
-    for (const auto& l : lines)
-    {
-        const auto trimmed = l.trim();
-        if (trimmed.isNotEmpty())
-            favoriteIds.addIfNotAlreadyThere(trimmed);
-    }
-}
-
-void AIAutoPanAudioProcessorEditor::PresetBrowserOverlay::saveFavorites() const
-{
-    const auto f = getSmartassFavoritesFile();
-    f.getParentDirectory().createDirectory();
-    f.replaceWithText(favoriteIds.joinIntoString("\n"));
-}
-
-void AIAutoPanAudioProcessorEditor::PresetBrowserOverlay::refreshList()
-{
-    loadFavorites();
-    allEntries.clear();
-
-    struct BuiltinDef { const char* id; const char* name; const char* cat; int factoryIdx; };
-    static constexpr BuiltinDef kBuiltins[] = {
-        { "factory_0", "Club Techno Masterpiece",                        "Electronic",    0 },
-        { "factory_1", "Billboard Pop Lead Vocal",                       "Pop / Hip-Hop", 1 },
-        { "factory_2", "Hard 808 Trap & Drill",                          "Pop / Hip-Hop", 2 },
-        { "factory_3", "Lush Melodic Trance & EDM",                      "Electronic",    3 },
-        { "factory_4", "Live Indie Rock Band",                           "Live / Score",  4 },
-        { "factory_5", "Epic Cinematic & Orchestral Score",              "Live / Score",  5 },
-        { "factory_6", "Podcast / Dialogue Studio Clarity",              "Live / Score",  6 },
-        { "factory_7", "Transparent 10-Stem AI Rescue",                  "Electronic",    7 },
-        { "iconic_0",  "Iconic: Billboard Pop (Crisp Vocal & Tight Sub)","Pop / Hip-Hop", 100 },
-        { "iconic_1",  "Iconic: Afterlife Techno (Deep Sub & Wide Space)","Electronic",   101 },
-        { "iconic_2",  "Iconic: 808 Trap / Hip-Hop (Heavy 808 & Vox)",   "Pop / Hip-Hop", 102 },
-        { "iconic_3",  "Iconic: 80s Synthwave (Studer Tape & Width)",    "Electronic",    103 },
-        { "iconic_4",  "Iconic: Warm Lo-Fi / Indie (Cozy Analog Glue)",  "Live / Score",  104 }
-    };
-
-    for (const auto& b : kBuiltins)
-    {
-        PresetEntry e;
-        e.id = b.id;
-        e.name = b.name;
-        e.category = b.cat;
-        e.factoryIdx = b.factoryIdx;
-        e.favorite = favoriteIds.contains(e.id);
-        allEntries.push_back(std::move(e));
-    }
-
-    const auto docsDir = juce::File::getSpecialLocation(juce::File::userDocumentsDirectory);
-    const std::array<juce::File, 2> scanDirs {
-        docsDir.getChildFile("SmartassVST Presets"),
-        docsDir
-    };
-    juce::StringArray seenPaths;
-    for (const auto& dir : scanDirs)
-    {
-        if (!dir.isDirectory())
-            continue;
-        for (const auto& f : dir.findChildFiles(juce::File::findFiles, false, "*.aiautopan"))
-        {
-            const auto full = f.getFullPathName();
-            if (seenPaths.contains(full))
-                continue;
-            seenPaths.add(full);
-
-            PresetEntry e;
-            e.id = "user_" + full;
-            e.name = f.getFileNameWithoutExtension();
-            e.category = "User Saved";
-            e.factoryIdx = -1;
-            e.userFile = f;
-            e.favorite = favoriteIds.contains(e.id);
-            allEntries.push_back(std::move(e));
-        }
-    }
-
-    for (int c = 0; c < static_cast<int>(catButtons.size()); ++c)
-    {
-        const bool sel = (c == activeCategory);
-        catButtons[static_cast<size_t>(c)].setColour(
-            juce::TextButton::buttonColourId,
-            sel ? juce::Colour(0xFF163A56) : juce::Colour(0xFF111827));
-        catButtons[static_cast<size_t>(c)].setColour(
-            juce::TextButton::textColourOffId,
-            sel ? kAccentCyan : kTextPrimary);
-    }
-
-    const auto query = searchBox.getText().trim().toLowerCase();
-    filteredIndices.clear();
-    for (int i = 0; i < static_cast<int>(allEntries.size()); ++i)
-    {
-        const auto& e = allEntries[static_cast<size_t>(i)];
-        bool catMatch = true;
-        if (activeCategory == 1)      catMatch = e.favorite;
-        else if (activeCategory == 2) catMatch = (e.category == "Electronic");
-        else if (activeCategory == 3) catMatch = (e.category == "Pop / Hip-Hop");
-        else if (activeCategory == 4) catMatch = (e.category == "Live / Score");
-        else if (activeCategory == 5) catMatch = (e.category == "User Saved");
-
-        if (!catMatch)
-            continue;
-
-        if (query.isNotEmpty() &&
-            !e.name.toLowerCase().contains(query) &&
-            !e.category.toLowerCase().contains(query))
-            continue;
-
-        filteredIndices.push_back(i);
-    }
-
-    if (pageOffset >= static_cast<int>(filteredIndices.size()))
-        pageOffset = 0;
-
-    const auto starOn  = juce::String::fromUTF8("\xe2\x98\x85");
-    const auto starOff = juce::String::fromUTF8("\xe2\x98\x86");
-
-    for (int r = 0; r < kRowsPerPage; ++r)
-    {
-        auto& row = rows[static_cast<size_t>(r)];
-        const int fPos = pageOffset + r;
-        const bool show = (fPos < static_cast<int>(filteredIndices.size()));
-        row.favBtn.setVisible(show);
-        row.titleLabel.setVisible(show);
-        row.catLabel.setVisible(show);
-        row.loadBtn.setVisible(show);
-
-        if (!show)
-        {
-            row.entryIdx = -1;
-            continue;
-        }
-
-        const int idx = filteredIndices[static_cast<size_t>(fPos)];
-        row.entryIdx = idx;
-        const auto& e = allEntries[static_cast<size_t>(idx)];
-        row.favBtn.setButtonText(e.favorite ? starOn : starOff);
-        row.favBtn.setColour(juce::TextButton::textColourOffId, e.favorite ? kWarnAmber : kTextMuted);
-        row.titleLabel.setText(e.name, juce::dontSendNotification);
-        row.catLabel.setText(e.category, juce::dontSendNotification);
-    }
-
-    prevBtn.setEnabled(pageOffset > 0);
-    nextBtn.setEnabled(pageOffset + kRowsPerPage < static_cast<int>(filteredIndices.size()));
-    resized();
-    repaint();
-}
-
-void AIAutoPanAudioProcessorEditor::PresetBrowserOverlay::paint(juce::Graphics& g)
-{
-    g.fillAll(kBgDark.withAlpha(0.92f));
-    auto card = getLocalBounds().withSizeKeepingCentre(780, 510).toFloat();
-    g.setColour(juce::Colour(0xFF0F172A));
-    g.fillRoundedRectangle(card, 12.0f);
-    g.setColour(kPanelBorder);
-    g.drawRoundedRectangle(card.reduced(0.5f), 12.0f, 1.5f);
-
-    auto inner = card.reduced(22.0f, 16.0f);
-    auto hdr = inner.removeFromTop(30.0f);
-    g.setColour(kAccentCyan);
-    g.setFont(juce::FontOptions(18.0f, juce::Font::bold));
-    g.drawText("SMARTASS PRESET BROWSER  (" + juce::String(filteredIndices.size()) + " PRESETS)",
-               hdr.removeFromLeft(430.0f), juce::Justification::centredLeft);
-
-    if (filteredIndices.empty())
-    {
-        g.setColour(kTextMuted);
-        g.setFont(juce::FontOptions(14.0f));
-        g.drawText("No presets match the current filter or search query.",
-                   card.withSizeKeepingCentre(500.0f, 40.0f), juce::Justification::centred);
-    }
-}
-
-void AIAutoPanAudioProcessorEditor::PresetBrowserOverlay::resized()
-{
-    auto card = getLocalBounds().withSizeKeepingCentre(780, 510).reduced(22, 16);
-    auto topBar = card.removeFromTop(30);
-    closeBtn.setBounds(topBar.removeFromRight(84));
-    topBar.removeFromRight(8);
-    saveNewBtn.setBounds(topBar.removeFromRight(124));
-    topBar.removeFromRight(8);
-    nextBtn.setBounds(topBar.removeFromRight(68));
-    topBar.removeFromRight(6);
-    prevBtn.setBounds(topBar.removeFromRight(68));
-
-    card.removeFromTop(10);
-    searchBox.setBounds(card.removeFromTop(32));
-    card.removeFromTop(10);
-
-    auto catBar = card.removeFromTop(28);
-    const int catW = (catBar.getWidth() - 5 * 6) / 6;
-    for (int c = 0; c < static_cast<int>(catButtons.size()); ++c)
-    {
-        catButtons[static_cast<size_t>(c)].setBounds(catBar.removeFromLeft(catW));
-        catBar.removeFromLeft(6);
-    }
-
-    card.removeFromTop(12);
-    for (int r = 0; r < kRowsPerPage; ++r)
-    {
-        auto rArea = card.removeFromTop(36);
-        card.removeFromTop(6);
-        auto& row = rows[static_cast<size_t>(r)];
-        row.favBtn.setBounds(rArea.removeFromLeft(36).reduced(0, 2));
-        rArea.removeFromLeft(10);
-        row.loadBtn.setBounds(rArea.removeFromRight(78).reduced(0, 2));
-        rArea.removeFromLeft(4);
-        row.catLabel.setBounds(rArea.removeFromRight(130));
-        rArea.removeFromRight(8);
-        row.titleLabel.setBounds(rArea);
-    }
-}
-
-// ============================================================================
-// v45.0 Background Offline Multi-Stem Batch Render Progress & Cancel Overlay
-// ============================================================================
-AIAutoPanAudioProcessorEditor::BatchProgressOverlay::BatchProgressOverlay(AIAutoPanAudioProcessorEditor& owner)
-    : editor(owner)
-{
-    cancelBtn.setColour(juce::TextButton::buttonColourId, juce::Colour(0xFF4C1D24));
-    cancelBtn.setColour(juce::TextButton::textColourOffId, kAccentRose);
-    cancelBtn.onClick = [this]() {
-        editor.audioProcessor.cancelBatchStemRender();
-        setVisible(false);
-    };
-    addAndMakeVisible(cancelBtn);
-}
-
-void AIAutoPanAudioProcessorEditor::BatchProgressOverlay::paint(juce::Graphics& g)
-{
-    g.fillAll(kBgDark.withAlpha(0.88f));
-    auto card = getLocalBounds().toFloat().withSizeKeepingCentre(500.0f, 195.0f);
-    g.setColour(juce::Colour(0xFF0F172A));
-    g.fillRoundedRectangle(card, 12.0f);
-    g.setColour(kAccentCyan);
-    g.drawRoundedRectangle(card.reduced(0.5f), 12.0f, 1.5f);
-
-    auto inner = card.reduced(26.0f, 20.0f);
-    g.setColour(kAccentCyan);
-    g.setFont(juce::FontOptions(17.5f, juce::Font::bold));
-    g.drawText("OFFLINE MULTI-STEM AI MIX & MASTER...", inner.removeFromTop(28.0f), juce::Justification::centred);
-
-    inner.removeFromTop(12.0f);
-    const float p = std::clamp(editor.cachedSnapshot.batchRenderProgress01, 0.0f, 1.0f);
-    g.setColour(kTextPrimary);
-    g.setFont(juce::FontOptions(13.0f, juce::Font::bold));
-    g.drawText("Rendering Linear-Phase + Closed-Loop LUFS Master ("
-               + juce::String(static_cast<int>(std::round(p * 100.0f))) + "%)",
-               inner.removeFromTop(22.0f), juce::Justification::centred);
-
-    inner.removeFromTop(8.0f);
-    auto bar = inner.removeFromTop(14.0f);
-    g.setColour(juce::Colour(0xFF0A0F1A));
-    g.fillRoundedRectangle(bar, 6.0f);
-    g.setColour(kAccentGreen);
-    if (p > 0.01f)
-        g.fillRoundedRectangle(bar.withWidth(std::max(10.0f, bar.getWidth() * p)), 6.0f);
-}
-
-void AIAutoPanAudioProcessorEditor::BatchProgressOverlay::resized()
-{
-    auto card = getLocalBounds().withSizeKeepingCentre(500, 195).reduced(26, 20);
-    cancelBtn.setBounds(card.removeFromBottom(32).withSizeKeepingCentre(150, 32));
-}
-
-AIAutoPanAudioProcessorEditor::MixReviewOverlay::MixReviewOverlay(
-    AIAutoPanAudioProcessorEditor& owner)
-    : editor(owner),
-      trackList("Pending track proposals", this)
-{
-    trackList.setColour(juce::ListBox::backgroundColourId, juce::Colour(0xFF0B1220));
-    trackList.setColour(juce::ListBox::outlineColourId, kPanelBorder);
-    trackList.setRowHeight(66);
-    trackList.setMultipleSelectionEnabled(false);
-    trackList.setTitle("Track proposals");
-    trackList.setTooltip("Select a track with the arrow keys. Press Enter or click a row to include or exclude it.");
-    addAndMakeVisible(trackList);
-
-    summaryLabel.setText("After applying, check Last Linked-Track Delivery for each track's response.",
-                         juce::dontSendNotification);
-    summaryLabel.setColour(juce::Label::textColourId, kTextMuted);
-    summaryLabel.setFont(juce::FontOptions(13.0f));
-    summaryLabel.setJustificationType(juce::Justification::centredLeft);
-    addAndMakeVisible(summaryLabel);
-
-    selectionLabel.setColour(juce::Label::textColourId, kAccentCyan);
-    selectionLabel.setFont(juce::FontOptions(12.0f, juce::Font::bold));
-    selectionLabel.setJustificationType(juce::Justification::centredLeft);
-    addAndMakeVisible(selectionLabel);
-
-    reviewProfileBox.addItem("Conservative", 1);
-    reviewProfileBox.addItem("Balanced", 2);
-    reviewProfileBox.addItem("Creative", 3);
-    reviewProfileBox.setTextWhenNothingSelected("All tracks...");
-    reviewProfileBox.setTitle("All tracks proposal profile");
-    reviewProfileBox.setTooltip("Set the profile for every staged track, replacing individual track profiles. This does not audition audio or change the master proposal.");
-    reviewProfileBox.onChange = [this]() {
-        if (!choices.empty() && !editor.audioProcessor.setPendingWholeSongProposalProfile(
-                choices.front().reviewRevision, reviewProfileBox.getSelectedId() - 1))
-            juce::AlertWindow::showMessageBoxAsync(
-                juce::MessageBoxIconType::WarningIcon,
-                "Could Not Change Profile",
-                "The proposal changed or this profile did not pass the safety check. Refresh the review and try again.");
-        refresh();
-    };
-    addAndMakeVisible(reviewProfileBox);
-
-    extendAnalysisButton.setTooltip("Play another passage and add it to this session's previous analysis.");
-    extendAnalysisButton.onClick = [this]() {
-        const auto options = juce::MessageBoxOptions::makeOptionsOkCancel(
-            juce::MessageBoxIconType::InfoIcon, "Extend Previous Analysis",
-            "Play the additional passage in the DAW, then stop analysis to review the updated proposal. "
-            "Repeated passages count again, earlier measurements remain, and the DAW edit selection is not detected. "
-            "Finishing with new audio replaces this pending proposal.",
-            "Start Analysis", "Cancel", this);
-        juce::Component::SafePointer<MixReviewOverlay> safeThis(this);
-        juce::AlertWindow::showAsync(options, [safeThis](int result) {
-            if (safeThis == nullptr || result != 1)
-                return;
-            if (safeThis->editor.audioProcessor.beginExtendPlayedAnalysis())
-                safeThis->setVisible(false);
-            else
-                juce::AlertWindow::showMessageBoxAsync(
-                    juce::MessageBoxIconType::WarningIcon, "Previous Analysis Unavailable",
-                    "Complete an analysis in this session before extending it.");
-        });
-    };
-    addAndMakeVisible(extendAnalysisButton);
-    editSectionButton.setTooltip("Edit the selected track's section targets before applying. Changes do not audition audio.");
-    editSectionButton.onClick = [this]() {
-        const int row = trackList.getSelectedRow();
-        if (row < 0 || row >= static_cast<int>(choices.size()) || !choices[static_cast<size_t>(row)].hasEditableSections)
-            return;
-        juce::PopupMenu menu;
-        menu.addItem(1, "Drop");
-        menu.addItem(2, "Breakdown");
-        menu.addItem(3, "Buildup");
-        const auto choice = choices[static_cast<size_t>(row)];
-        juce::Component::SafePointer<MixReviewOverlay> safeThis(this);
-        menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&editSectionButton),
-            [safeThis, choice](int selection) {
-                if (safeThis != nullptr && selection >= 1 && selection <= 3 && safeThis->isVisible())
-                    safeThis->openSectionEditor(choice, selection - 1);
-            });
-    };
-    addAndMakeVisible(editSectionButton);
-
-    trackProfileButton.setTooltip("Set the selected track's proposal profile. This adjusts selected targets, not a complete blend with its current settings.");
-    trackProfileButton.onClick = [this]() {
-        const int row = trackList.getSelectedRow();
-        if (row < 0 || row >= static_cast<int>(choices.size()))
-            return;
-        const auto choice = choices[static_cast<size_t>(row)];
-        juce::PopupMenu menu;
-        menu.addItem(1, "Conservative", true, choice.proposalProfile == 0);
-        menu.addItem(2, "Balanced", true, choice.proposalProfile == 1);
-        menu.addItem(3, "Creative", true, choice.proposalProfile == 2);
-        juce::Component::SafePointer<MixReviewOverlay> safeThis(this);
-        menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&trackProfileButton),
-            [safeThis, choice](int selected) {
-                if (safeThis == nullptr || !safeThis->isVisible() || selected < 1 || selected > 3)
-                    return;
-                if (!safeThis->editor.audioProcessor.setPendingWholeSongTrackProposalProfile(
-                        choice.reviewRevision, choice.targetInstanceId, selected - 1))
-                    juce::AlertWindow::showMessageBoxAsync(
-                        juce::MessageBoxIconType::WarningIcon, "Track Profile Not Changed",
-                        "The proposal changed or this profile did not pass the safety check. Refresh the review and try again.");
-                safeThis->refresh();
-            });
-    };
-    addAndMakeVisible(trackProfileButton);
-
-    trackStrengthButton.setTooltip("Set the selected track's continuous proposal strength. 0% makes no change; 100% uses the staged targets.");
-    trackStrengthButton.onClick = [this]() {
-        const int row = trackList.getSelectedRow();
-        if (row < 0 || row >= static_cast<int>(choices.size()))
-            return;
-        const auto choice = choices[static_cast<size_t>(row)];
-        juce::PopupMenu menu;
-        const std::array<int, 5> strengths { 0, 25, 50, 75, 100 };
-        for (size_t i = 0; i < strengths.size(); ++i)
-            menu.addItem(static_cast<int>(i + 1),
-                         juce::String(strengths[i]) + "%",
-                         true, choice.proposalStrengthPct == strengths[i]);
-        juce::Component::SafePointer<MixReviewOverlay> safeThis(this);
-        menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&trackStrengthButton),
-            [safeThis, choice, strengths](int selected) {
-                if (safeThis == nullptr || !safeThis->isVisible()
-                    || selected < 1 || selected > static_cast<int>(strengths.size()))
-                    return;
-                if (!safeThis->editor.audioProcessor.setPendingWholeSongTrackProposalStrength(
-                        choice.reviewRevision, choice.targetInstanceId, strengths[static_cast<size_t>(selected - 1)]))
-                    juce::AlertWindow::showMessageBoxAsync(
-                        juce::MessageBoxIconType::WarningIcon, "Track Strength Not Changed",
-                        "The proposal changed or this strength did not pass the safety check.");
-                safeThis->refresh();
-            });
-    };
-    addAndMakeVisible(trackStrengthButton);
-
-    previewMasterButton.setTooltip("Preview only the staged master processing. Linked-track proposals are not auditioned.");
-    previewMasterButton.onClick = [this]() {
-        if (editor.audioProcessor.isPendingMasterPreviewActive())
-        {
-            editor.audioProcessor.stopPendingMasterPreview();
-            updatePreviewButton();
-            return;
-        }
-        const auto options = juce::MessageBoxOptions::makeOptionsOkCancel(
-            juce::MessageBoxIconType::WarningIcon, "Master-only Preview",
-            "This previews the staged master profile only; linked-track proposals are not auditioned. "
-            "It changes live output and real-time recordings. Do not bounce while previewing. "
-            "It uses the current master DSP, so filter and dynamics tails may persist briefly after stopping. "
-            "Host parameters and project state are not changed. Enable Auto Master before starting.",
-            "Preview Master", "Cancel", this);
-        juce::Component::SafePointer<MixReviewOverlay> safeThis(this);
-        juce::AlertWindow::showAsync(options, [safeThis](int result) {
-            if (safeThis == nullptr || result != 1 || !safeThis->isVisible())
-                return;
-            if (!safeThis->editor.audioProcessor.beginPendingMasterPreview())
-                juce::AlertWindow::showMessageBoxAsync(
-                    juce::MessageBoxIconType::WarningIcon, "Master Preview Unavailable",
-                    "A valid pending master proposal, master mode, enabled Auto Master, and live processing are required. "
-                    "Disable AI bypass, reference listening, and blind master A/B before previewing.");
-            safeThis->updatePreviewButton();
-        });
-    };
-    addAndMakeVisible(previewMasterButton);
-
-    rationaleText.setMultiLine(true);
-    rationaleText.setReadOnly(true);
-    rationaleText.setScrollbarsShown(true);
-    rationaleText.setTitle("Selected proposal explanation");
-    rationaleText.setColour(juce::TextEditor::backgroundColourId, juce::Colour(0xFF101827));
-    rationaleText.setColour(juce::TextEditor::textColourId, kTextPrimary);
-    rationaleText.setColour(juce::TextEditor::outlineColourId, kPanelBorder);
-    rationaleText.setFont(juce::FontOptions(12.0f));
-    addAndMakeVisible(rationaleText);
-
-    reportText.setMultiLine(true);
-    reportText.setReadOnly(true);
-    reportText.setScrollbarsShown(true);
-    reportText.setTitle("Complete AutoMix proposal details");
-    reportText.setColour(juce::TextEditor::backgroundColourId, juce::Colour(0xFF101827));
-    reportText.setColour(juce::TextEditor::textColourId, kTextPrimary);
-    reportText.setFont(juce::FontOptions(13.0f));
-    addChildComponent(reportText);
-    detailsButton.setTooltip("Show the full proposal, including any pending master settings and explanations.");
-    detailsButton.onClick = [this]() {
-        showFullReport = !showFullReport;
-        trackList.setVisible(!showFullReport);
-        rationaleText.setVisible(!showFullReport);
-        reportText.setVisible(showFullReport);
-        const bool compact = std::min(940, std::max(300, getWidth() - 32)) < 650;
-        detailsButton.setButtonText(showFullReport ? (compact ? "Tracks" : "Track List")
-                                                 : (compact ? "Details" : "Full Details"));
-        if (showFullReport)
-        {
-            reportText.setText(editor.audioProcessor.getPendingWholeSongReviewText(true), false);
-            reportText.setCaretPosition(0);
-            reportText.grabKeyboardFocus();
-        }
-        else
-            trackList.grabKeyboardFocus();
-    };
-    addAndMakeVisible(detailsButton);
-
-    auto styleButton = [](juce::TextButton& button, juce::Colour background, juce::Colour text) {
-        button.setColour(juce::TextButton::buttonColourId, background);
-        button.setColour(juce::TextButton::textColourOffId, text);
-        button.setColour(juce::TextButton::textColourOnId, text);
-    };
-    styleButton(applyButton, juce::Colour(0xFF065F46), kTextPrimary);
-    styleButton(discardButton, juce::Colour(0xFF4C1D2B), juce::Colour(0xFFFFB4C0));
-    styleButton(keepEditingButton, juce::Colour(0xFF1E293B), kTextPrimary);
-    applyButton.onClick = [this]() {
-        if (!editor.audioProcessor.canApplyPendingWholeSongMix())
-        {
-            refresh();
-            return;
-        }
-        editor.audioProcessor.applyPendingWholeSongMix();
-        if (editor.audioProcessor.hasPendingWholeSongReview())
-        {
-            juce::AlertWindow::showMessageBoxAsync(
-                juce::MessageBoxIconType::WarningIcon, "Mix Not Sent",
-                "The pending proposal could not be sent. It remains available for review; check the linked-track status and try again.");
-            refresh();
-            return;
-        }
-        setVisible(false);
-    };
-    discardButton.onClick = [this]() {
-        editor.audioProcessor.discardPendingWholeSongMix();
-        setVisible(false);
-    };
-    keepEditingButton.onClick = [this]() { setVisible(false); };
-    addAndMakeVisible(applyButton);
-    addAndMakeVisible(discardButton);
-    addAndMakeVisible(keepEditingButton);
-}
-
-void AIAutoPanAudioProcessorEditor::MixReviewOverlay::refresh()
-{
-    choices = editor.audioProcessor.getPendingWholeSongTrackChoices();
-    updateAnalysisNotice(editor.audioProcessor.getUIStateSnapshot());
-    const auto selectedCount = std::count_if(choices.begin(), choices.end(),
-        [](const auto& choice) { return choice.included; });
-    const bool hasMaster = editor.audioProcessor.hasPendingAutoMasterProposal();
-    updatePreviewButton();
-    extendAnalysisButton.setEnabled(editor.audioProcessor.canExtendPlayedAnalysis());
-    reviewProfileBox.setEnabled(!choices.empty());
-    const int defaultProfile = editor.audioProcessor.getPendingWholeSongProposalProfile();
-    const bool mixedProfiles = std::any_of(choices.begin(), choices.end(),
-        [defaultProfile](const auto& choice) { return choice.proposalProfile != defaultProfile; });
-    reviewProfileBox.setSelectedId(mixedProfiles ? 0 : defaultProfile + 1, juce::dontSendNotification);
-    selectionLabel.setText(
-        juce::String(static_cast<int>(selectedCount)) + " of "
-            + juce::String(static_cast<int>(choices.size())) + " tracks selected"
-            + (hasMaster ? "  |  Master proposal will also apply" : ""),
-        juce::dontSendNotification);
-    const bool canApply = editor.audioProcessor.canApplyPendingWholeSongMix();
-    applyButton.setEnabled(canApply);
-    applyButton.setButtonText(std::min(940, std::max(300, getWidth() - 32)) < 650
-        ? "Apply" : (hasMaster ? "Apply + Master" : "Apply Selected"));
-    applyButton.setTooltip(canApply
-        ? "Send selected track proposals and apply any pending master proposal. Check Last Linked-Track Delivery afterward."
-        : "Select a track before applying; no master proposal is available.");
-    trackList.updateContent();
-    selectedRowsChanged(trackList.getSelectedRow());
-    trackList.repaint();
-    repaint();
-}
-
-void AIAutoPanAudioProcessorEditor::MixReviewOverlay::updateAnalysisNotice(
-    const AIAutoPanAudioProcessor::UIStateSnapshot& snapshot)
-{
-    const auto text = !snapshot.analysisChangeCheckAvailable
-        ? "Analysis change check unavailable. Review diagnostics before applying."
-        : snapshot.analysisChangesDetected
-            ? "Observed settings changed since analysis. Consider reanalyzing."
-            : "After applying, check Last Linked-Track Delivery for each track's response.";
-    summaryLabel.setText(text, juce::dontSendNotification);
-    summaryLabel.setColour(juce::Label::textColourId,
-                           !snapshot.analysisChangeCheckAvailable || snapshot.analysisChangesDetected
-                               ? kWarnAmber : kTextMuted);
-}
-
-void AIAutoPanAudioProcessorEditor::MixReviewOverlay::updatePreviewButton()
-{
-    const bool active = editor.audioProcessor.isPendingMasterPreviewActive();
-    const bool compact = std::min(940, std::max(300, getWidth() - 32)) < 650;
-    previewMasterButton.setButtonText(active ? (compact ? "Stop Preview" : "Stop Master Preview")
-                                             : (compact ? "Preview..." : "Preview Master..."));
-    previewMasterButton.setEnabled(active || editor.audioProcessor.hasPendingAutoMasterProposal());
-}
-
-void AIAutoPanAudioProcessorEditor::MixReviewOverlay::visibilityChanged()
-{
-    if (!isVisible())
-        editor.audioProcessor.stopPendingMasterPreview();
-}
-
-void AIAutoPanAudioProcessorEditor::MixReviewOverlay::focusTrackList()
-{
-    showFullReport = false;
-    trackList.setVisible(true);
-    rationaleText.setVisible(true);
-    reportText.setVisible(false);
-    detailsButton.setButtonText(std::min(940, std::max(300, getWidth() - 32)) < 650 ? "Details" : "Full Details");
-    if (!choices.empty())
-        trackList.selectRow(0);
-    trackList.grabKeyboardFocus();
-}
-
-void AIAutoPanAudioProcessorEditor::MixReviewOverlay::paint(juce::Graphics& g)
-{
-    g.fillAll(kBgDark.withAlpha(0.90f));
-    const auto card = getLocalBounds().toFloat().withSizeKeepingCentre(
-        static_cast<float>(std::min(940, std::max(300, getWidth() - 32))),
-        static_cast<float>(std::min(700, std::max(300, getHeight() - 32))));
-    drawGlassCard(g, card, 16.0f);
-
-    auto header = card.reduced(26.0f, 18.0f).removeFromTop(34.0f);
-    g.setColour(kAccentCyan);
-    g.setFont(juce::FontOptions(19.0f, juce::Font::bold));
-    g.drawText("REVIEW AND APPLY  /  AI MIX", header, juce::Justification::centredLeft);
-
-}
-
-void AIAutoPanAudioProcessorEditor::MixReviewOverlay::resized()
-{
-    const int cardWidth = std::min(940, std::max(300, getWidth() - 32));
-    const int cardHeight = std::min(700, std::max(300, getHeight() - 32));
-    auto card = getLocalBounds().withSizeKeepingCentre(cardWidth, cardHeight).reduced(26, 18);
-    card.removeFromTop(77);
-    auto selectionRow = card.removeFromTop(22);
-    reviewProfileBox.setBounds(selectionRow.removeFromRight(std::min(180, selectionRow.getWidth() / 2)));
-    card.removeFromTop(4);
-    auto actionRow = card.removeFromTop(28);
-    const int actionWidth = actionRow.getWidth() / 5;
-    extendAnalysisButton.setButtonText(cardHeight < 430 || cardWidth < 650 ? "Extend..." : "Extend Analysis...");
-    editSectionButton.setButtonText(cardWidth < 650 ? "Sections..." : "Edit Sections...");
-    trackProfileButton.setButtonText(cardWidth < 650 ? "Profile..." : "Track Profile...");
-    trackStrengthButton.setButtonText(cardWidth < 650 ? "Strength..." : "Track Strength...");
-    updatePreviewButton();
-    previewMasterButton.setBounds(actionRow.removeFromLeft(actionWidth));
-    editSectionButton.setBounds(actionRow.removeFromLeft(actionWidth));
-    trackProfileButton.setBounds(actionRow.removeFromLeft(actionWidth));
-    trackStrengthButton.setBounds(actionRow.removeFromLeft(actionWidth));
-    extendAnalysisButton.setBounds(actionRow);
-    selectionLabel.setBounds(selectionRow);
-    card.removeFromTop(8);
-    auto footer = card.removeFromBottom(42);
-    if (cardWidth < 650)
-    {
-        const int gap = 4;
-        const int buttonWidth = std::max(0, (footer.getWidth() - gap * 3) / 4);
-        detailsButton.setBounds(footer.removeFromLeft(buttonWidth));
-        footer.removeFromLeft(gap);
-        keepEditingButton.setBounds(footer.removeFromLeft(buttonWidth));
-        footer.removeFromLeft(gap);
-        discardButton.setBounds(footer.removeFromLeft(buttonWidth));
-        footer.removeFromLeft(gap);
-        applyButton.setBounds(footer);
-        detailsButton.setButtonText(showFullReport ? "Tracks" : "Details");
-        keepEditingButton.setButtonText("Later");
-        discardButton.setButtonText("Discard");
-        applyButton.setButtonText("Apply");
-    }
-    else
-    {
-        detailsButton.setBounds(footer.removeFromLeft(120));
-        applyButton.setBounds(footer.removeFromRight(160));
-        footer.removeFromRight(10);
-        discardButton.setBounds(footer.removeFromRight(145));
-        footer.removeFromRight(10);
-        keepEditingButton.setBounds(footer.removeFromRight(140));
-        detailsButton.setButtonText(showFullReport ? "Track List" : "Full Details");
-        keepEditingButton.setButtonText("Keep Editing");
-        discardButton.setButtonText("Discard Preview");
-        applyButton.setButtonText(editor.audioProcessor.hasPendingAutoMasterProposal() ? "Apply + Master" : "Apply Selected");
-    }
-    reportText.setBounds(card);
-    rationaleText.setBounds(card.removeFromBottom(std::min(150, std::max(76, card.getHeight() / 2))));
-    card.removeFromBottom(8);
-    trackList.setBounds(card);
-    summaryLabel.setBounds(getLocalBounds().withSizeKeepingCentre(cardWidth, cardHeight)
-                               .reduced(26, 18).withY(
-                                   getLocalBounds().withSizeKeepingCentre(cardWidth, cardHeight).getY() + 52)
-                               .withHeight(20));
-}
-
-int AIAutoPanAudioProcessorEditor::MixReviewOverlay::getNumRows()
-{
-    return static_cast<int>(choices.size());
-}
-
-juce::String AIAutoPanAudioProcessorEditor::MixReviewOverlay::getNameForRow(int rowNumber)
-{
-    if (rowNumber < 0 || rowNumber >= static_cast<int>(choices.size()))
-        return {};
-    const auto& choice = choices[static_cast<size_t>(rowNumber)];
-    static constexpr std::array<const char*, 3> profileNames { "Conservative", "Balanced", "Creative" };
-    return choice.displayName + (choice.included ? ", included" : ", excluded")
-        + (choice.blocksMasterDirectives ? ", blocks master directives" : "")
-        + (choice.limitsDirectiveTargets ? ", limits incoming targets" : "")
-        + (choice.excludesDirectiveTargets ? ", excludes incoming targets" : "")
-        + (choice.pinsLiveTargets ? ", pins live targets" : "")
-        + ", profile " + profileNames[static_cast<size_t>(std::clamp(choice.proposalProfile, 0, 2))]
-        + ", strength " + juce::String(choice.proposalStrengthPct) + " percent"
-        + ", role " + choice.roleName + ", role score "
-        + juce::String(static_cast<int>(std::round(choice.roleConfidence * 100.0f))) + " percent";
-}
-
-void AIAutoPanAudioProcessorEditor::MixReviewOverlay::paintListBoxItem(
-    int rowNumber, juce::Graphics& g, int width, int height, bool rowIsSelected)
-{
-    if (rowNumber < 0 || rowNumber >= static_cast<int>(choices.size()))
-        return;
-
-    const auto& choice = choices[static_cast<size_t>(rowNumber)];
-    auto row = juce::Rectangle<float>(0.0f, 0.0f, static_cast<float>(width),
-                                      static_cast<float>(height)).reduced(5.0f, 3.0f);
-    g.setColour(choice.included ? juce::Colour(0xFF152237) : juce::Colour(0xFF101827));
-    g.fillRoundedRectangle(row, 7.0f);
-    if (rowIsSelected)
-    {
-        g.setColour(kAccentCyan);
-        g.drawRoundedRectangle(row.reduced(0.5f), 7.0f, 1.5f);
-    }
-
-    auto checkbox = row.withSizeKeepingCentre(18.0f, 18.0f).withX(row.getX() + 10.0f);
-    g.setColour(choice.included ? kAccentCyan : kPanelBorder);
-    g.drawRoundedRectangle(checkbox, 3.0f, 1.5f);
-    if (choice.included)
-    {
-        juce::Path check;
-        check.startNewSubPath(checkbox.getX() + 4.0f, checkbox.getCentreY());
-        check.lineTo(checkbox.getX() + 8.0f, checkbox.getBottom() - 4.0f);
-        check.lineTo(checkbox.getRight() - 3.0f, checkbox.getY() + 4.0f);
-        g.strokePath(check, juce::PathStrokeType(2.0f));
-    }
-
-    auto textArea = row.withTrimmedLeft(42.0f).withTrimmedRight(10.0f);
-    g.setColour(kTextPrimary);
-    g.setFont(juce::FontOptions(13.0f, juce::Font::bold));
-    g.drawText((choice.blocksMasterDirectives ? "[BLOCKED] " : (choice.included ? "[INCLUDE] " : "[EXCLUDE] ")) + choice.displayName,
-               textArea.removeFromTop(23.0f),
-               juce::Justification::centredLeft, true);
-
-    const auto confidencePercent = static_cast<int>(std::round(choice.roleConfidence * 100.0f));
-    auto details = choice.roleName + "  |  role score " + juce::String(confidencePercent) + "%"
-        + (confidencePercent < 50 ? " (check)" : "");
-    const auto live = std::find_if(editor.cachedSnapshot.allTracks.begin(),
-                                   editor.cachedSnapshot.allTracks.end(),
-        [&choice](const aiautopan::MixTrackSnapshot& track) {
-            return track.instanceId == choice.targetInstanceId;
-        });
-    details += "  |  Live AI gain ";
-    details += live != editor.cachedSnapshot.allTracks.end()
-        ? juce::String(live->autoGainDb, 1) + " dB, pan " + formatPanText(live->currentPan)
-        : "unavailable";
-    details += "  |  Proposed gain " + juce::String(choice.gainDb, 1)
-        + " dB, pan " + formatPanText(choice.pan)
-        + "  |  Strength " + juce::String(choice.proposalStrengthPct) + "%";
-    g.setColour(kTextPrimary);
-    g.setFont(juce::FontOptions(11.5f));
-    g.drawFittedText(details, textArea.toNearestInt(), juce::Justification::centredLeft, 2, 1.0f);
-}
-
-void AIAutoPanAudioProcessorEditor::MixReviewOverlay::listBoxItemClicked(
-    int row, const juce::MouseEvent&)
-{
-    toggleTrack(row);
-}
-
-void AIAutoPanAudioProcessorEditor::MixReviewOverlay::returnKeyPressed(int row)
-{
-    toggleTrack(row);
-}
-
-void AIAutoPanAudioProcessorEditor::MixReviewOverlay::selectedRowsChanged(int row)
-{
-    trackProfileButton.setEnabled(row >= 0 && row < static_cast<int>(choices.size()));
-    trackStrengthButton.setEnabled(row >= 0 && row < static_cast<int>(choices.size()));
-    editSectionButton.setEnabled(row >= 0 && row < static_cast<int>(choices.size())
-        && choices[static_cast<size_t>(row)].hasEditableSections);
-    if (row < 0 || row >= static_cast<int>(choices.size()))
-    {
-        rationaleText.setText("Select a track to see the proposal explanation.", false);
-        return;
-    }
-    const auto& choice = choices[static_cast<size_t>(row)];
-    rationaleText.setText(choice.displayName + (choice.included ? " [INCLUDE]\n" : " [EXCLUDE]\n")
-        + choice.evidenceSummary + "\n" + choice.analysisCoverage + choice.parameterChanges
-        + choice.profileComparison + "Why: " + choice.rationale
-        + ".\nRole score is a heuristic, not a probability. Live values are snapshots; proposed values are targets, not rendered results.\n\n"
-        + editor.audioProcessor.getUIStateSnapshot().analysisFreshness,
-        false);
-}
-
-void AIAutoPanAudioProcessorEditor::MixReviewOverlay::openSectionEditor(
-    const AIAutoPanAudioProcessor::PendingMixTrackChoice& choice, int section)
-{
-    if (sectionEditor != nullptr || section < 0 || section >= 3 || !choice.hasEditableSections)
-        return;
-    static constexpr std::array<const char*, 3> names { "Drop", "Breakdown", "Buildup" };
-    const auto& values = choice.sections[static_cast<size_t>(section)];
-    sectionEditor = std::make_unique<juce::AlertWindow>(
-        choice.displayName + " - " + names[static_cast<size_t>(section)],
-        "Edit relative section targets. Track protections and later automation can change the result. "
-        "Leave transition blank to keep the track's current setting.",
-        juce::MessageBoxIconType::NoIcon);
-    sectionEditor->addTextEditor("gain", juce::String(values.gainDb, 2), "Gain trim (dB, -4 to 4)");
-    sectionEditor->addTextEditor("depth", juce::String(values.depth * 100.0f, 1), "Depth trim (%, -50 to 50)");
-    sectionEditor->addTextEditor("width", juce::String(values.width * 100.0f, 1), "Width trim (%, -50 to 50)");
-    sectionEditor->addTextEditor("comp", juce::String(values.compThresholdDb, 2), "Compressor threshold trim (dB, -6 to 6)");
-    sectionEditor->addTextEditor("tail", juce::String(values.tailScale * 100.0f, 1), "Tail scale (%, 50 to 140)");
-    juce::String eq;
-    for (const auto value : values.eqDb)
-        eq << (eq.isEmpty() ? "" : ", ") << juce::String(value, 2);
-    sectionEditor->addTextEditor("eq", eq, "Six EQ trims in dB, low to high (-6 to 6; comma-separated)");
-    sectionEditor->addTextEditor("time", choice.sectionTransitionMs >= 0.0f
-        ? juce::String(choice.sectionTransitionMs, 0) : juce::String(),
-        "Transition time constant in ms (50 to 3000; all sections)");
-    sectionEditor->addButton("Save", 1);
-    sectionEditor->addButton("Cancel", 0);
-    juce::Component::SafePointer<MixReviewOverlay> safeThis(this);
-    sectionEditor->enterModalState(true, juce::ModalCallbackFunction::create(
-        [safeThis, choice, section](int result) {
-            if (safeThis == nullptr || safeThis->sectionEditor == nullptr)
-                return;
-            juce::StringArray fields;
-            for (const auto* key : { "gain", "depth", "width", "comp", "tail", "eq", "time" })
-                fields.add(safeThis->sectionEditor->getTextEditorContents(key));
-            juce::MessageManager::callAsync([safeThis, choice, section, result, fields]() {
-                if (safeThis == nullptr)
-                    return;
-                safeThis->sectionEditor.reset();
-                if (result != 1 || !safeThis->isVisible())
-                    return;
-                AIAutoPanAudioProcessor::PendingSectionSettings settings;
-                float depth = 0.0f, width = 0.0f, tail = 0.0f, transition = -1.0f;
-                auto eqFields = juce::StringArray::fromTokens(fields[5], ",", "");
-                bool valid = parseFiniteNumber(fields[0], settings.gainDb)
-                    && parseFiniteNumber(fields[1], depth)
-                    && parseFiniteNumber(fields[2], width)
-                    && parseFiniteNumber(fields[3], settings.compThresholdDb)
-                    && parseFiniteNumber(fields[4], tail)
-                    && (fields[6].trim().isEmpty() || parseFiniteNumber(fields[6], transition))
-                    && eqFields.size() == 6;
-                for (int band = 0; valid && band < 6; ++band)
-                    valid = parseFiniteNumber(eqFields[band], settings.eqDb[static_cast<size_t>(band)]);
-                settings.depth = depth * 0.01f;
-                settings.width = width * 0.01f;
-                settings.tailScale = tail * 0.01f;
-                if (!valid || !safeThis->editor.audioProcessor.setPendingSectionSettings(
-                        choice.reviewRevision, choice.targetInstanceId, section, settings, transition))
-                    juce::AlertWindow::showMessageBoxAsync(
-                        juce::MessageBoxIconType::WarningIcon, "Section Edit Not Saved",
-                        "Check the field ranges and peak headroom, or refresh the review if the proposal changed.");
-                safeThis->refresh();
-            });
-        }), false);
-}
-
-void AIAutoPanAudioProcessorEditor::MixReviewOverlay::toggleTrack(int row)
-{
-    if (row < 0 || row >= static_cast<int>(choices.size()))
-        return;
-
-    auto& choice = choices[static_cast<size_t>(row)];
-    const bool included = !choice.included;
-    if (!editor.audioProcessor.setPendingWholeSongTrackIncluded(
-            choice.reviewRevision, choice.targetInstanceId, included))
-    {
-        refresh();
-        return;
-    }
-
-    choice.included = included;
-    refresh();
-}
-
-// ============================================================================
-// v47.2 Master Bus Live AI Mix Summary Page (States, Redactions, Applied FX)
-// ============================================================================
-AIAutoPanAudioProcessorEditor::MasterSummaryPage::MasterSummaryPage(AIAutoPanAudioProcessorEditor& owner)
-    : editor(owner)
-{
-    setOpaque(true);
-
-    auto styleBtn = [](juce::TextButton& b, juce::Colour bg, juce::Colour fg) {
-        b.setColour(juce::TextButton::buttonColourId, bg);
-        b.setColour(juce::TextButton::textColourOffId, fg);
-    };
-    styleBtn(filterAllBtn, juce::Colour(0xFF1E293B), kTextPrimary);
-    styleBtn(filterActiveBtn, juce::Colour(0xFF1E293B), kTextMuted);
-    styleBtn(filterIssuesBtn, juce::Colour(0xFF1E293B), kTextMuted);
-    styleBtn(prevPageBtn, juce::Colour(0xFF1E293B), kTextPrimary);
-    styleBtn(nextPageBtn, juce::Colour(0xFF1E293B), kTextPrimary);
-    styleBtn(backToMixBtn, juce::Colour(0xFF0E7490), kTextPrimary);
-
-    filterAllBtn.onClick = [this]() {
-        filterMode = 0;
-        pageOffset = 0;
-        refresh();
-    };
-    filterActiveBtn.onClick = [this]() {
-        filterMode = 1;
-        pageOffset = 0;
-        refresh();
-    };
-    filterIssuesBtn.onClick = [this]() {
-        filterMode = 2;
-        pageOffset = 0;
-        refresh();
-    };
-    prevPageBtn.onClick = [this]() {
-        pageOffset = std::max(0, pageOffset - kCardsPerPage);
-        refresh();
-    };
-    nextPageBtn.onClick = [this]() {
-        if (pageOffset + kCardsPerPage < static_cast<int>(filteredTracks.size()))
-            pageOffset += kCardsPerPage;
-        refresh();
-    };
-    reSolveMixBtn.onClick = [this]() {
-        editor.audioProcessor.reSolveCachedWholeSongAutoMix();
-        editor.showPendingWholeSongReviewDialog();
-        refresh();
-    };
-    styleBtn(fixAllIssuesBtn, juce::Colour(0xFF065F46), kTextPrimary);
-    fixAllIssuesBtn.onClick = [this]() {
-        editor.audioProcessor.applyMixDoctorAutoFix();
-        editor.audioProcessor.reSolveCachedWholeSongAutoMix();
-        refresh();
-    };
-    backToMixBtn.onClick = [this]() {
-        editor.setMasterSummaryPageVisible(false);
-    };
-
-    addAndMakeVisible(filterAllBtn);
-    addAndMakeVisible(filterActiveBtn);
-    addAndMakeVisible(filterIssuesBtn);
-    addAndMakeVisible(prevPageBtn);
-    addAndMakeVisible(nextPageBtn);
-    addAndMakeVisible(reSolveMixBtn);
-    addAndMakeVisible(fixAllIssuesBtn);
-    addAndMakeVisible(backToMixBtn);
-
-    autoMasterAmtSlider.setSliderStyle(juce::Slider::LinearHorizontal);
-    autoMasterAmtSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 38, 16);
-    autoMasterAmtSlider.setTextValueSuffix("%");
-    addAndMakeVisible(autoMasterAmtSlider);
-    autoMasterAmtAttachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
-        editor.audioProcessor.getAPVTS(), "autoMasterAmount", autoMasterAmtSlider);
-
-    masterCharacterBox.addItemList({ "Master: Balanced", "Master: Transparent", "Master: Punch" }, 1);
-    masterCharacterBox.setTooltip("Choose the AutoMaster character, then review the regenerated proposal. Transparent reduces tonal/dynamic moves; Punch favors transient retention. Analyze the full mix first if this control is unavailable.");
-    addAndMakeVisible(masterCharacterBox);
-    masterCharacterAttachment = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(
-        editor.audioProcessor.getAPVTS(), "autoMasterCharacter", masterCharacterBox);
-    masterCharacterBox.onChange = [this]() {
-        if (editor.audioProcessor.reSolveCachedWholeSongAutoMix())
-            editor.showPendingWholeSongReviewDialog();
-    };
-
-    addAndMakeVisible(autoMasterMatchBtn);
-    autoMasterMatchAttachment = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(
-        editor.audioProcessor.getAPVTS(), "autoMasterMatchBypass", autoMasterMatchBtn);
-
-    styleBtn(autoMasterResetBtn, juce::Colour(0xFF7F1D1D), kTextPrimary);
-    autoMasterResetBtn.onClick = [this]() {
-        editor.audioProcessor.resetAutoMasterProfile();
-        refresh();
-    };
-    addAndMakeVisible(autoMasterResetBtn);
-
-    styleBtn(blindAutoMasterABBtn, juce::Colour(0xFF0E7490), kTextPrimary);
-    blindAutoMasterABBtn.setTooltip("Blindly compare the active AutoMaster candidate with its loudness-matched bypass. Candidate identity is randomized and votes are saved by genre and mix intent.");
-    blindAutoMasterABBtn.onClick = [this]() {
-        if (editor.audioProcessor.isBlindAutoMasterAB())
-        {
-            editor.audioProcessor.endBlindAutoMasterAB();
-            ratedMasterABSide = -1;
-        }
-        else if (!editor.audioProcessor.beginBlindAutoMasterAB())
-        {
-            juce::AlertWindow::showMessageBoxAsync(
-                juce::MessageBoxIconType::WarningIcon,
-                "AutoMaster A/B Unavailable",
-                "Analyze the full mix and apply the current AutoMaster character first. The profile must be safe and the AutoMaster amount must be above 0%.");
-        }
-        refresh();
-    };
-    addAndMakeVisible(blindAutoMasterABBtn);
-
-    styleBtn(auditionAutoMasterABBtn, juce::Colour(0xFF1E293B), kTextPrimary);
-    auditionAutoMasterABBtn.onClick = [this]() {
-        if (editor.audioProcessor.toggleBlindAutoMasterAB())
-            ratedMasterABSide = -1;
-        refresh();
-    };
-    addChildComponent(auditionAutoMasterABBtn);
-
-    styleBtn(preferAutoMasterABBtn, juce::Colour(0xFF065F46), kTextPrimary);
-    preferAutoMasterABBtn.onClick = [this]() {
-        const bool showingA = editor.audioProcessor.isBlindAutoMasterShowingA();
-        if (editor.audioProcessor.recordBlindAutoMasterPreference())
-            ratedMasterABSide = showingA ? 0 : 1;
-        refresh();
-    };
-    addChildComponent(preferAutoMasterABBtn);
-}
-
-void AIAutoPanAudioProcessorEditor::MasterSummaryPage::mouseDown(const juce::MouseEvent& e)
-{
-    const auto pt = e.position;
-    for (const auto& hit : rowActionHits)
-    {
-        if (hit.soloR.contains(pt))
-        {
-            aiautopan::RemoteTrackCommand cmd {};
-            cmd.targetInstanceId = hit.id;
-            cmd.solo = hit.solo ? 0 : 1;
-            editor.audioProcessor.sendRemoteTrackCommand(cmd);
-            return;
-        }
-        if (hit.muteR.contains(pt))
-        {
-            aiautopan::RemoteTrackCommand cmd {};
-            cmd.targetInstanceId = hit.id;
-            cmd.mute = hit.mute ? 0 : 1;
-            editor.audioProcessor.sendRemoteTrackCommand(cmd);
-            return;
-        }
-        if (hit.prioR.contains(pt))
-        {
-            aiautopan::RemoteTrackCommand cmd {};
-            cmd.targetInstanceId = hit.id;
-            cmd.userPriority = (hit.userPriority + 1) % 4;
-            editor.audioProcessor.sendRemoteTrackCommand(cmd);
-            return;
-        }
-    }
-}
-
-void AIAutoPanAudioProcessorEditor::MasterSummaryPage::mouseWheelMove(const juce::MouseEvent&, const juce::MouseWheelDetails& wheel)
-{
-    if (wheel.deltaY < -0.05f && pageOffset + kCardsPerPage < static_cast<int>(filteredTracks.size()))
-    {
-        pageOffset += kCardsPerPage;
-        refresh();
-    }
-    else if (wheel.deltaY > 0.05f && pageOffset > 0)
-    {
-        pageOffset = std::max(0, pageOffset - kCardsPerPage);
-        refresh();
-    }
-}
-
-void AIAutoPanAudioProcessorEditor::MasterSummaryPage::refresh()
-{
-    // The displayed rows may change before the next paint; don't use their old hit targets.
-    rowActionHits.clear();
-    auto& audioProcessorRef = editor.audioProcessor;
-    const bool blindAbActive = audioProcessorRef.isBlindAutoMasterAB();
-    const bool showingA = blindAbActive && audioProcessorRef.isBlindAutoMasterShowingA();
-    blindAutoMasterABBtn.setButtonText(blindAbActive ? "End Blind" : "Blind A/B");
-    auditionAutoMasterABBtn.setButtonText(showingA ? "Switch to B" : "Switch to A");
-    preferAutoMasterABBtn.setButtonText(ratedMasterABSide == 0 ? "Saved A"
-        : (ratedMasterABSide == 1 ? "Saved B" : (showingA ? "Prefer A" : "Prefer B")));
-    auditionAutoMasterABBtn.setVisible(blindAbActive);
-    preferAutoMasterABBtn.setVisible(blindAbActive);
-    blindAutoMasterABBtn.setEnabled(blindAbActive
-        || (editor.cachedSnapshot.autoMasterProfile.valid
-            && editor.cachedSnapshot.autoMasterAmountPct > 0.5f));
-    masterCharacterBox.setVisible(!blindAbActive);
-    autoMasterAmtSlider.setEnabled(!blindAbActive);
-    autoMasterMatchBtn.setEnabled(!blindAbActive);
-    autoMasterMatchBtn.setVisible(!blindAbActive);
-    autoMasterResetBtn.setEnabled(!blindAbActive);
-    masterCharacterBox.setEnabled(editor.cachedSnapshot.autoMixHasCachedSong && !blindAbActive);
-    filteredTracks.clear();
-    const auto& src = editor.cachedSnapshot.allTracks;
-    filteredTracks.reserve(src.size());
-
-    auto hasTrackIssue = [](const aiautopan::MixTrackSnapshot& t) noexcept {
-        return (t.stereoCorrelation < 0.08f) || (std::min(t.band3Corr[0], t.band3Corr[1]) < 0.08f)
-            || (t.phaseGuardActive) || (t.resonanceSeverity > 0.40f) || (t.rmsDb > -4.5f)
-            || (t.inputTrimDb < -1.5f);
-    };
-
-    // Place Master Bus / self instance first, then deterministic peer sort so pages never jump on slot reuse
-    for (const auto& t : src)
-    {
-        if (filterMode == 1 && !t.isActive && t.instanceId != editor.cachedSnapshot.selfId)
-            continue;
-        if (filterMode == 2 && !hasTrackIssue(t))
-            continue;
-        if (t.role == aiautopan::InstrumentRole::MasterBus || t.instanceId == editor.cachedSnapshot.selfId)
-            filteredTracks.push_back(t);
-    }
-    const size_t headCount = filteredTracks.size();
-    for (const auto& t : src)
-    {
-        if (filterMode == 1 && !t.isActive)
-            continue;
-        if (filterMode == 2 && !hasTrackIssue(t))
-            continue;
-        if (t.role != aiautopan::InstrumentRole::MasterBus && t.instanceId != editor.cachedSnapshot.selfId)
-            filteredTracks.push_back(t);
-    }
-    if (filteredTracks.size() > headCount)
-    {
-        auto priKey = [](int p) noexcept {
-            return (p == 1) ? 0 : (p == 3 ? 2 : 1); // Hero -> Auto/Normal -> Support
-        };
-        std::sort(filteredTracks.begin() + static_cast<std::ptrdiff_t>(headCount), filteredTracks.end(),
-                  [&](const aiautopan::MixTrackSnapshot& a, const aiautopan::MixTrackSnapshot& b) {
-                      if (a.isActive != b.isActive) return a.isActive > b.isActive;
-                      const int pa = priKey(a.userPriority), pb = priKey(b.userPriority);
-                      if (pa != pb) return pa < pb;
-                      if (a.trackName != b.trackName) return a.trackName < b.trackName;
-                      return a.instanceId < b.instanceId;
-                  });
-    }
-
-    const int total = static_cast<int>(filteredTracks.size());
-    if (pageOffset >= total)
-        pageOffset = std::max(0, ((std::max(1, total) - 1) / kCardsPerPage) * kCardsPerPage);
-
-    const bool canPrev = (pageOffset > 0);
-    const bool canNext = (pageOffset + kCardsPerPage < total);
-    if (prevPageBtn.isEnabled() != canPrev)
-        prevPageBtn.setEnabled(canPrev);
-    if (nextPageBtn.isEnabled() != canNext)
-        nextPageBtn.setEnabled(canNext);
-
-    const int filterState = filterMode;
-    if (lastFilterButtonState != filterState)
-    {
-        lastFilterButtonState = filterState;
-        filterAllBtn.setColour(juce::TextButton::buttonColourId, filterMode == 0 ? juce::Colour(0xFF0E7490) : juce::Colour(0xFF1E293B));
-        filterActiveBtn.setColour(juce::TextButton::buttonColourId, filterMode == 1 ? juce::Colour(0xFF0E7490) : juce::Colour(0xFF1E293B));
-        filterIssuesBtn.setColour(juce::TextButton::buttonColourId, filterMode == 2 ? kAccentRose.darker(0.35f) : juce::Colour(0xFF1E293B));
-    }
-    repaint();
-}
-
-void AIAutoPanAudioProcessorEditor::MasterSummaryPage::paint(juce::Graphics& g)
-{
-    rowActionHits.clear();
-    g.fillAll(kBgDark);
-
-    auto area = getLocalBounds().toFloat();
-    g.setColour(kPanelBg);
-    g.fillRoundedRectangle(area, 10.0f);
-    g.setColour(kPanelBorder);
-    g.drawRoundedRectangle(area.reduced(0.5f), 10.0f, 1.2f);
-
-    const auto& snap = editor.cachedSnapshot;
-    const auto& apvts = editor.audioProcessor.getAPVTS();
-    const int genreIdx = static_cast<int>(apvts.getRawParameterValue("genre")->load());
-    const auto& genreCfg = aiautopan::getGenreSettings(static_cast<aiautopan::GenreProfile>(genreIdx));
-    const int lufsIdx = static_cast<int>(apvts.getRawParameterValue("lufsTarget")->load());
-    const int limIdx = static_cast<int>(apvts.getRawParameterValue("limiterChar")->load());
-    const bool cleanStyle = (static_cast<int>(apvts.getRawParameterValue("mixStyle")->load()) == 0);
-    static constexpr const char* kLufsTargets[4] = {
-        "Club PA (-7 LUFS)", "SoundCloud (-11 LUFS)", "Streaming (-14 LUFS)", "Web Video (-16 LUFS)"
-    };
-    static constexpr const char* kLimNames[3] = { "Punch ISP", "Transparent Lookahead", "Club Soft-Clip ADAA" };
-    static constexpr const char* kRoomNames[4] = { "Tight Booth", "Warm Plate", "Concert Hall", "Shimmer Wide" };
-
-    int activeCount = 0;
-    int bypassedCount = 0;
-    for (const auto& t : snap.allTracks)
-    {
-        if (t.isActive) ++activeCount;
-        if (t.aiBypassed) ++bypassedCount;
-    }
-
-    auto inner = area.reduced(14.0f, 10.0f);
-
-    // Top Summary Header Strip
-    auto topBar = inner.removeFromTop(86.0f);
-    g.setColour(juce::Colour(0xFF0A111F));
-    g.fillRoundedRectangle(topBar, 8.0f);
-    g.setColour(kAccentCyan.withAlpha(0.35f));
-    g.drawRoundedRectangle(topBar.reduced(0.5f), 8.0f, 1.0f);
-
-    auto topTxt = topBar.reduced(12.0f, 7.0f);
-    auto titleRow = topTxt.removeFromTop(26.0f);
-    titleRow.removeFromRight(420.0f);
-    g.setColour(kAccentCyan);
-    g.setFont(juce::FontOptions(15.5f, juce::Font::bold));
-    g.drawText(juce::String::fromUTF8("MASTER BUS  \xE2\x80\xA2  LIVE AI MIX & MASTER ARCHITECTURE SUMMARY"),
-               titleRow, juce::Justification::centredLeft);
-
-    topTxt.removeFromTop(3.0f);
-    g.setColour(kTextPrimary);
-    g.setFont(juce::FontOptions(11.5f));
-    const juce::String kBullet = juce::String::fromUTF8("  \xE2\x80\xA2  ");
-    const juce::String globalLine1 =
-        "Channels: " + juce::String(static_cast<int>(snap.allTracks.size()))
-        + " (" + juce::String(activeCount) + " Active"
-        + (bypassedCount > 0 ? (", " + juce::String(bypassedCount) + " Bypassed") : "") + ")"
-        + "   |   Mode: " + (snap.mixFrozen ? juce::String("FROZEN LOCK")
-                            : (snap.autoMixDynamicMode ? juce::String("DYNAMIC AUTOMIX") : juce::String("LIVE AI")))
-        + (editor.blindAutoMixAb ? juce::String(" [BLIND A/B]")
-           : (snap.autoMixAbShowingPre ? juce::String(" [PRE-AB]") : juce::String()))
-        + "   |   " + juce::String(genreCfg.name)
-        + "   |   " + juce::String(kLufsTargets[std::clamp(
-            lufsIdx, 0, static_cast<int>(aiautopan::LoudnessTarget::Count) - 1)])
-        + "   |   Headroom: " + (snap.mixHeadroomEnabled ? juce::String("-6 dB Safe") : juce::String("Release -1 dBTP"));
-    g.drawText(globalLine1, topTxt.removeFromTop(17.0f), juce::Justification::centredLeft, true);
-
-    g.setColour(kTextMuted);
-    g.setFont(juce::FontOptions(11.0f));
-    const auto selectedLoudnessTarget = static_cast<aiautopan::LoudnessTarget>(std::clamp(
-        lufsIdx, 0, static_cast<int>(aiautopan::LoudnessTarget::Count) - 1));
-    const float tgtLufsVal = aiautopan::getLoudnessTargetLufs(selectedLoudnessTarget);
-    const juce::String lufsBadge = (snap.integratedLufs > -55.0f)
-        ? (std::abs(snap.integratedLufs - tgtLufsVal) <= 1.2f ? " [ON TARGET]"
-            : (snap.integratedLufs < tgtLufsVal - 1.2f ? " [QUIET]" : " [LOUD]"))
-        : "";
-    const juce::String qcBadge =
-        ((snap.loudnessRangeLu > 0.1f && snap.loudnessRangeLu < 3.5f) ? juce::String(" [OVER-SQUASHED LRA]") : juce::String())
-        + ((snap.maxShortTermLufs > tgtLufsVal + 2.5f) ? juce::String(" [DROP TOO HOT]") : juce::String());
-    const juce::String globalLine2 =
-        "Master Output: " + juce::String(snap.integratedLufs, 1) + " LUFS-I" + lufsBadge + qcBadge + kBullet
-        + "LRA " + juce::String(snap.loudnessRangeLu, 1) + " LU" + kBullet
-        + "Peak " + juce::String(snap.maxTruePeakDbTp, 2) + " dBTP"
-        + "   |   Style: " + juce::String(cleanStyle ? "Clean Transparent" : "Analog Console")
-        + " + " + juce::String(snap.linearPhaseMasterActive ? "Linear-Phase 65-Tap FIR" : "Zero-Delay IIR")
-        + " + " + juce::String(kLimNames[std::clamp(limIdx, 0, 2)])
-        + " (" + juce::String(snap.masterLatencySamples) + " smp PDC)"
-        + "   |   Room: " + juce::String(kRoomNames[std::clamp(snap.studioRoomIdx, 0, 3)])
-        + "   |   Health: " + juce::String(snap.scorecard.grade) + " (" + juce::String(snap.mixHealthScore) + "%)";
-    g.drawText(globalLine2, topTxt.removeFromTop(16.0f), juce::Justification::centredLeft, true);
-
-    if (snap.autoMasterProfile.valid)
-    {
-        const auto& am = snap.autoMasterProfile;
-        const bool blindAutoMasterAB = editor.audioProcessor.isBlindAutoMasterAB();
-        g.setColour(blindAutoMasterAB ? kTextMuted : (snap.autoMasterEnabled ? kAccentGreen : kTextMuted));
-        g.setFont(juce::FontOptions(10.5f, juce::Font::bold));
-        static constexpr const char* kTonalVerdicts[5] = { "BALANCED", "SUB-HEAVY", "BOX/MUD", "DARK", "BRIGHT" };
-        static constexpr const char* kMasterCharacters[3] = { "BALANCED", "TRANSPARENT", "PUNCH" };
-        const int masterCharacterIdx = std::clamp(am.character, 0, 2);
-        const juce::String amLine = blindAutoMasterAB
-            ? "BLIND AUTOMASTER A/B - randomized candidate vs loudness-matched bypass. Use the A/B controls to audition and rate."
-            :
-            juce::String(snap.autoMasterEnabled ? ("AI AUTO MIX & MASTER (" + juce::String(static_cast<int>(std::round(snap.autoMasterAmountPct))) + "%): ") : "AI AUTO MIX & MASTER (BYPASSED): ")
-            + "[" + juce::String(kMasterCharacters[masterCharacterIdx]) + " / "
-            + juce::String(kTonalVerdicts[std::clamp(am.tonalVerdictCode, 0, 4)]) + "]  "
-            + "EQ [Sub " + juce::String(am.subTiltDb, 1) + " | Mud@" + juce::String(static_cast<int>(std::round(am.mudFreqHz))) + " " + juce::String(am.mudCutDb, 1)
-            + " | Pres@" + juce::String(static_cast<int>(std::round(am.presenceFreqHz))) + " " + juce::String(am.presenceDb, 1)
-            + " | Air " + juce::String(am.airShelfDb, 1) + " dB]"
-            + "   MB [L " + juce::String(am.mbLowRatio, 1) + ":1 (" + juce::String(snap.masterMbGrDb[0], 1) + ")"
-            + " | M " + juce::String(am.mbMidRatio, 1) + ":1 (" + juce::String(snap.masterMbGrDb[1], 1) + ")"
-            + " | H " + juce::String(am.mbHighRatio, 1) + ":1 (" + juce::String(snap.masterMbGrDb[2], 1) + ")]"
-            + "   LIM [+" + juce::String(am.limiterDriveDb, 1) + "dB @ " + juce::String(am.limiterCeilingDb, 1)
-            + " dBTP, GR " + juce::String(snap.masterLimiterGrDb, 1) + "dB, HPF " + juce::String(static_cast<int>(std::round(am.subRumbleHpfHz))) + "Hz]"
-            + (am.inputTrimDb < -0.05f ? ("  Trim " + juce::String(am.inputTrimDb, 1) + "dB") : juce::String())
-            + (std::abs(am.lrBalanceDb) > 0.05f ? ("  Bal " + juce::String(am.lrBalanceDb, 1) + "dB") : juce::String())
-            + (am.hotInputClipRisk ? juce::String("  [HOT INPUT]") : juce::String())
-            + (am.subPhaseRisk ? juce::String("  [SUB PHASE]") : juce::String());
-        auto amRect = topTxt.removeFromTop(18.0f);
-        amRect.removeFromRight(290.0f);
-        // v78.0: Compact 4-node Mini Master EQ Curve on right edge of amRect
-        auto eqCurveR = amRect.removeFromRight(68.0f).reduced(4.0f, 2.0f);
-        g.setColour(juce::Colour(0xFF0F172A));
-        g.fillRoundedRectangle(eqCurveR, 3.0f);
-        g.setColour(kPanelBorder);
-        g.drawRoundedRectangle(eqCurveR, 3.0f, 0.8f);
-        const float midY = eqCurveR.getCentreY();
-        g.setColour(kTextMuted.withAlpha(0.35f));
-        g.drawHorizontalLine(static_cast<int>(std::round(midY)), eqCurveR.getX() + 2.0f, eqCurveR.getRight() - 2.0f);
-        juce::Path eqPath;
-        const float ptsY[4] = {
-            midY - std::clamp(am.subTiltDb, -3.5f, 3.5f) * (eqCurveR.getHeight() * 0.11f),
-            midY - std::clamp(am.mudCutDb, -3.5f, 3.5f) * (eqCurveR.getHeight() * 0.11f),
-            midY - std::clamp(am.presenceDb, -3.5f, 3.5f) * (eqCurveR.getHeight() * 0.11f),
-            midY - std::clamp(am.airShelfDb, -3.5f, 3.5f) * (eqCurveR.getHeight() * 0.11f)
-        };
-        for (int i = 0; i < 4; ++i)
-        {
-            const float px = eqCurveR.getX() + 5.0f + static_cast<float>(i) * ((eqCurveR.getWidth() - 10.0f) / 3.0f);
-            if (i == 0) eqPath.startNewSubPath(px, ptsY[i]);
-            else        eqPath.lineTo(px, ptsY[i]);
-        }
-        g.setColour(snap.autoMasterEnabled ? kAccentCyan : kTextMuted);
-        g.strokePath(eqPath, juce::PathStrokeType(1.4f));
-        amRect.removeFromRight(4.0f);
-        g.setColour(snap.autoMasterEnabled ? kAccentGreen : kTextMuted);
-        g.drawText(amLine, amRect, juce::Justification::centredLeft, true);
-    }
-
-    inner.removeFromTop(8.0f);
-
-    // 3-Column Header Labels
-    auto colHdr = inner.removeFromTop(18.0f);
-    const float wState = colHdr.getWidth() * 0.25f;
-    const float wRedact = colHdr.getWidth() * 0.37f;
-    auto h1 = colHdr.removeFromLeft(wState);
-    auto h2 = colHdr.removeFromLeft(wRedact);
-    auto h3 = colHdr;
-    g.setFont(juce::FontOptions(11.0f, juce::Font::bold));
-    g.setColour(kTextPrimary);
-    g.drawText("PLUGIN STATE & METERING", h1.reduced(8.0f, 0.0f), juce::Justification::centredLeft);
-    g.setColour(kWarnAmber);
-    g.drawText("HOW IT REDACTS SOUND (CUTS, CARVES & GR)", h2.reduced(8.0f, 0.0f), juce::Justification::centredLeft);
-    g.setColour(kAccentGreen);
-    g.drawText("WHAT IT APPLIES (STAGE, EQ, CHARACTER & FX)", h3.reduced(8.0f, 0.0f), juce::Justification::centredLeft);
-
-    inner.removeFromTop(4.0f);
-
-    const int total = static_cast<int>(filteredTracks.size());
-    if (total == 0)
-    {
-        g.setColour(kTextMuted);
-        g.setFont(juce::FontOptions(14.0f));
-        g.drawText("No linked Smartass VST instances match the current filter. Play audio or switch to 'All Channels'.",
-                   inner, juce::Justification::centred);
-        return;
-    }
-
-    const int endIdx = std::min(total, pageOffset + kCardsPerPage);
-    const float rowGap = 6.0f;
-    const float cardH = std::min(102.0f, (inner.getHeight() - 18.0f - rowGap * (kCardsPerPage - 1)) / static_cast<float>(kCardsPerPage));
-
-    auto appendPart = [](juce::String& s, const juce::String& part) {
-        if (part.isEmpty()) return;
-        if (s.isNotEmpty()) s << "  •  ";
-        s << part;
-    };
-    auto fmtSignedDb = [](float db) -> juce::String {
-        return (db >= 0.0f ? "+" : "") + juce::String(db, 1) + "dB";
-    };
-
-    for (int idx = pageOffset; idx < endIdx; ++idx)
-    {
-        const auto& t = filteredTracks[static_cast<size_t>(idx)];
-        auto card = inner.removeFromTop(cardH);
-        inner.removeFromTop(rowGap);
-
-        const bool isSelf = (t.instanceId == snap.selfId);
-        const bool isMaster = (t.role == aiautopan::InstrumentRole::MasterBus);
-        const auto& rp = aiautopan::getRoleProfile(t.role);
-        const juce::Colour roleCol(rp.argbColor);
-
-        g.setColour(juce::Colour(isSelf ? 0xFF131D30 : 0xFF0C1423));
-        g.fillRoundedRectangle(card, 7.0f);
-        g.setColour(isSelf ? kAccentCyan.withAlpha(0.55f) : kPanelBorder);
-        g.drawRoundedRectangle(card.reduced(0.5f), 7.0f, 1.0f);
-
-        // Role Color Accent Bar
-        g.setColour(roleCol);
-        g.fillRoundedRectangle(card.getX() + 1.0f, card.getY() + 6.0f, 4.0f, card.getHeight() - 12.0f, 2.0f);
-
-        auto rowInner = card.reduced(10.0f, 6.0f);
-        rowInner.removeFromLeft(4.0f);
-        auto cState = rowInner.removeFromLeft(wState - 14.0f);
-        auto cRedact = rowInner.removeFromLeft(wRedact);
-        auto cApply = rowInner;
-
-        // Vertical column dividers
-        g.setColour(kPanelBorder.withAlpha(0.45f));
-        g.drawLine(cRedact.getX(), card.getY() + 6.0f, cRedact.getX(), card.getBottom() - 6.0f, 1.0f);
-        g.drawLine(cApply.getX(), card.getY() + 6.0f, cApply.getX(), card.getBottom() - 6.0f, 1.0f);
-
-        // --- Column 1: STATE ---
-        {
-            auto sBox = cState.reduced(6.0f, 2.0f);
-            auto topRow = sBox.removeFromTop(18.0f);
-            if (!isMaster)
-            {
-                auto muteR = topRow.removeFromRight(22.0f).reduced(1.0f, 1.0f);
-                auto soloR = topRow.removeFromRight(22.0f).reduced(1.0f, 1.0f);
-                auto prioR = topRow.removeFromRight(40.0f).reduced(1.0f, 1.0f);
-                rowActionHits.push_back({ soloR, muteR, prioR, t.instanceId, t.soloActive, t.muteActive, t.userPriority });
-
-                const char* prioLbl = (t.userPriority == 1) ? "HERO" : (t.userPriority == 2 ? "NORM" : (t.userPriority == 3 ? "SUPP" : "AUTO"));
-                const juce::Colour prioCol = (t.userPriority == 1) ? kAccentCyan : (t.userPriority == 3 ? kTextMuted : juce::Colour(0xFF1E293B));
-                g.setColour(prioCol);
-                g.fillRoundedRectangle(prioR, 3.0f);
-                g.setColour((t.userPriority == 1) ? juce::Colours::black : kTextPrimary);
-                g.setFont(juce::FontOptions(9.0f, juce::Font::bold));
-                g.drawText(prioLbl, prioR, juce::Justification::centred);
-
-                g.setColour(t.soloActive ? kWarnAmber : juce::Colour(0xFF1E293B));
-                g.fillRoundedRectangle(soloR, 3.0f);
-                g.setColour(t.soloActive ? juce::Colours::black : kTextMuted);
-                g.setFont(juce::FontOptions(10.0f, juce::Font::bold));
-                g.drawText("S", soloR, juce::Justification::centred);
-
-                g.setColour(t.muteActive ? kAccentRose : juce::Colour(0xFF1E293B));
-                g.fillRoundedRectangle(muteR, 3.0f);
-                g.setColour(t.muteActive ? juce::Colours::white : kTextMuted);
-                g.drawText("M", muteR, juce::Justification::centred);
-            }
-            const juce::String smTag = (t.levelPanOnly && !isMaster) ? " [L+P]" : "";
-            g.setColour(kTextPrimary);
-            g.setFont(juce::FontOptions(12.5f, juce::Font::bold));
-            g.drawText(juce::String(t.trackName).substring(0, 15) + (isSelf ? " (YOU)" : "") + smTag,
-                       topRow, juce::Justification::centredLeft, true);
-
-            const juce::String modeTxt = t.aiBypassed ? "RAW BYPASS"
-                                       : ((t.levelPanOnly && !isMaster) ? "LEVEL & PAN"
-                                       : (snap.mixFrozen && !isMaster ? "FROZEN LOCK"
-                                       : (t.operatingMode == 2 ? "MANUAL" : (t.operatingMode == 1 ? "AI LOCK" : "AI AUTO"))));
-            g.setColour(t.aiBypassed ? kAccentRose : (t.isActive ? kAccentCyan : kTextMuted));
-            g.setFont(juce::FontOptions(11.0f, juce::Font::bold));
-            g.drawText(juce::String(rp.shortName) + "  •  " + modeTxt + "  •  " + (t.isActive ? "ACTIVE" : "IDLE")
-                       + "  •  Mix " + juce::String(static_cast<int>(std::round(t.mixPct))) + "%",
-                       sBox.removeFromTop(17.0f), juce::Justification::centredLeft, true);
-
-            const juce::String pitchTxt = (t.midiNote >= 0)
-                ? ("  |  " + juce::String(aiautopan::midiNoteToName(t.midiNote)) + " (" + juce::String(static_cast<int>(std::round(t.fundamentalHz))) + "Hz)")
-                : "";
-            const juce::String corrTxt = "  |  3B:"
-                + juce::String(t.band3Corr[0], 1) + "/"
-                + juce::String(t.band3Corr[1], 1) + "/"
-                + juce::String(t.band3Corr[2], 1);
-            g.setColour(kTextMuted);
-            g.setFont(juce::FontOptions(10.5f));
-            g.drawText("LUFS " + juce::String(t.shortTermLufs, 1)
-                       + "  |  RMS " + juce::String(t.rmsDb, 1) + "dB"
-                       + "  |  PLR " + juce::String(t.dynamicRangePlr, 1) + pitchTxt + corrTxt,
-                       sBox, juce::Justification::centredLeft, true);
-        }
-
-        // --- Column 2: HOW IT REDACTS SOUND ---
-        {
-            auto rBox = cRedact.reduced(8.0f, 2.0f);
-            if (t.aiBypassed)
-            {
-                g.setColour(kAccentRose);
-                g.setFont(juce::FontOptions(11.5f, juce::Font::bold));
-                g.drawFittedText("Bypassed - zero filters, cuts, or dynamics applied to signal.",
-                                 rBox.toNearestInt(), juce::Justification::topLeft, 2, 0.85f);
-            }
-            else if (t.levelPanOnly && !isMaster)
-            {
-                g.setColour(kTextMuted);
-                g.setFont(juce::FontOptions(11.0f, juce::Font::bold));
-                g.drawFittedText("Level & Pan Only - filters, EQ, dynamics & FX bypassed.",
-                                 rBox.toNearestInt(), juce::Justification::topLeft, 2, 0.85f);
-            }
-            else
-            {
-                juce::String cutLine1;
-                if (t.hpfHz >= 20.0f)
-                    appendPart(cutLine1, "Auto-HPF " + juce::String(static_cast<int>(std::round(t.hpfHz))) + "Hz");
-                if (t.buildupHpfHz >= 30.0f)
-                    appendPart(cutLine1, "Buildup HPF " + juce::String(static_cast<int>(std::round(t.buildupHpfHz))) + "Hz");
-                if (t.surgicalDipDb <= -0.15f && t.surgicalDipHz >= 30.0f)
-                    appendPart(cutLine1, "Surgical " + juce::String(t.surgicalDipDb, 1) + "dB @ " + juce::String(static_cast<int>(std::round(t.surgicalDipHz))) + "Hz");
-                if (t.unmaskMaxCutDb <= -0.15f && t.unmaskMaxCutHz >= 30.0f)
-                    appendPart(cutLine1, "Unmask " + juce::String(t.unmaskMaxCutDb, 1) + "dB @ " + juce::String(static_cast<int>(std::round(t.unmaskMaxCutHz))) + "Hz");
-                if (t.noteClashNotchDb <= -0.15f && t.noteClashHz >= 30.0f)
-                    appendPart(cutLine1, "Clash " + juce::String(t.noteClashNotchDb, 1) + "dB @ " + juce::String(static_cast<int>(std::round(t.noteClashHz))) + "Hz");
-                if (t.mudDipDb <= -0.15f)
-                    appendPart(cutLine1, "Mud " + juce::String(t.mudDipDb, 1) + "dB");
-                if (isMaster && t.masterMidCutDb <= -0.10f)
-                    appendPart(cutLine1, "Mid-Cut " + juce::String(t.masterMidCutDb, 1) + "dB @ 250Hz");
-                if (t.deHarshDb <= -0.15f)
-                    appendPart(cutLine1, "DeHarsh " + juce::String(t.deHarshDb, 1) + "dB @ " + juce::String(static_cast<int>(std::round(t.resonanceFreqHz))) + "Hz");
-                if (t.inputTrimDb <= -0.15f)
-                    appendPart(cutLine1, "HotTrim " + juce::String(t.inputTrimDb, 1) + "dB");
-
-                juce::String cutLine2;
-                if (t.sidechainGrDb <= -0.15f)
-                    appendPart(cutLine2, juce::String(isMaster ? "Master Glue " : (t.subOnlySc ? "Sub-SC " : "24B Spec-SC ")) + juce::String(t.sidechainGrDb, 1) + "dB");
-                if ((t.channelFeaturesMask & 4u) != 0)
-                    appendPart(cutLine2, "Ext-SC 24B");
-                if (t.compGrDb <= -0.15f)
-                    appendPart(cutLine2, "Comp GR " + juce::String(t.compGrDb, 1) + "dB");
-                if (t.deEssPct >= 3.0f)
-                    appendPart(cutLine2, "De-Ess " + juce::String(static_cast<int>(std::round(t.deEssPct))) + "%");
-                if (t.cleanerPct >= 2.0f)
-                    appendPart(cutLine2, "Floor Gate " + juce::String(static_cast<int>(std::round(t.cleanerPct))) + "%");
-                if (t.bassMonoEnabled)
-                    appendPart(cutLine2, "BassMono <" + juce::String(static_cast<int>(std::round(t.bassMonoHz))) + "Hz");
-                if (t.phaseInverted || t.phaseDelayMs > 0.05f)
-                    appendPart(cutLine2, (t.phaseInverted ? juce::String::fromUTF8("180\xC2\xB0 ") : juce::String()) + "+" + juce::String(t.phaseDelayMs, 2) + "ms");
-                else if (t.phaseGuardActive)
-                    appendPart(cutLine2, "Phase Guard");
-
-                if (cutLine1.isEmpty() && cutLine2.isEmpty())
-                    cutLine1 = "Clean pass-through (no spectral or dynamic redactions active)";
-
-                g.setColour(cutLine1.isEmpty() ? kTextMuted : kWarnAmber);
-                g.setFont(juce::FontOptions(11.0f, juce::Font::bold));
-                g.drawFittedText(cutLine1.isNotEmpty() ? cutLine1 : cutLine2,
-                                 rBox.removeFromTop(cutLine1.isNotEmpty() && cutLine2.isNotEmpty() ? 38.0f : 56.0f).toNearestInt(),
-                                 juce::Justification::topLeft, 2, 0.85f);
-
-                if (cutLine1.isNotEmpty() && cutLine2.isNotEmpty())
-                {
-                    g.setColour(kTextMuted);
-                    g.setFont(juce::FontOptions(11.0f));
-                    g.drawFittedText(cutLine2, rBox.toNearestInt(), juce::Justification::topLeft, 2, 0.85f);
-                }
-            }
-        }
-
-        // --- Column 3: WHAT IT APPLIES ---
-        {
-            auto aBox = cApply.reduced(8.0f, 2.0f);
-            if (t.aiBypassed)
-            {
-                g.setColour(kTextMuted);
-                g.setFont(juce::FontOptions(11.0f));
-                g.drawFittedText("Gain/Loudness-matched dry pass-through"
-                                 + juce::String(isMaster ? " (constant PDC aligned)." : "."),
-                                 aBox.toNearestInt(), juce::Justification::topLeft, 2, 0.85f);
-            }
-            else if (t.levelPanOnly && !isMaster)
-            {
-                juce::String lpLine;
-                appendPart(lpLine, "Pan " + formatPanText(t.currentPan));
-                if (std::abs(t.autoGainDb) >= 0.1f)
-                    appendPart(lpLine, "Gain " + fmtSignedDb(t.autoGainDb));
-                appendPart(lpLine, "Mix " + juce::String(static_cast<int>(std::round(t.mixPct))) + "%");
-                g.setColour(kAccentCyan);
-                g.setFont(juce::FontOptions(11.0f, juce::Font::bold));
-                g.drawFittedText(lpLine, aBox.toNearestInt(), juce::Justification::topLeft, 2, 0.85f);
-            }
-            else
-            {
-                juce::String applyLine1;
-                appendPart(applyLine1, isMaster ? juce::String("Center Master") : ("Pan " + formatPanText(t.currentPan)));
-                appendPart(applyLine1, "Width " + juce::String(static_cast<int>(std::round(t.currentWidth * 100.0f))) + "%");
-                if (!isMaster && t.currentDepth >= 0.02f)
-                    appendPart(applyLine1, "Depth " + juce::String(static_cast<int>(std::round(t.currentDepth * 100.0f))) + "%");
-                if (std::abs(t.autoGainDb) >= 0.1f)
-                    appendPart(applyLine1, "Gain " + fmtSignedDb(t.autoGainDb));
-                if (isMaster && std::abs(t.masterMakeupDb) >= 0.15f)
-                    appendPart(applyLine1, "LUFS-Trim " + fmtSignedDb(t.masterMakeupDb));
-                if (std::abs(t.vocalRiderDb) >= 0.15f)
-                    appendPart(applyLine1, "VoxRide " + fmtSignedDb(t.vocalRiderDb));
-                appendPart(applyLine1, aiautopan::getStudioFlavorName(static_cast<aiautopan::StudioConsoleFlavor>(t.consoleFlavor)));
-
-                juce::String applyLine2;
-                static constexpr const char* kEqFreqTags[6] = { "65", "160", "400", "1.2k", "3.5k", "9.5k" };
-                juce::String eqStr;
-                for (size_t k = 0; k < 6; ++k)
-                {
-                    if (std::abs(t.eq6Db[k]) >= 0.15f)
-                    {
-                        if (eqStr.isNotEmpty()) eqStr << " ";
-                        eqStr << kEqFreqTags[k] << ":" << fmtSignedDb(t.eq6Db[k]);
-                    }
-                }
-                if (eqStr.isNotEmpty())
-                    appendPart(applyLine2, "EQ6 [" + eqStr + "]");
-                if (t.airLiftDb >= 0.15f)
-                    appendPart(applyLine2, "Air +" + juce::String(t.airLiftDb, 1) + "dB");
-                if (isMaster && t.masterSideAirDb >= 0.10f)
-                    appendPart(applyLine2, "Side-Air +" + juce::String(t.masterSideAirDb, 1) + "dB");
-                if (t.subBoostPct >= 2.0f)
-                    appendPart(applyLine2, "SubBoost " + juce::String(static_cast<int>(std::round(t.subBoostPct))) + "%");
-                if (std::abs(t.punchPct) >= 2.0f)
-                    appendPart(applyLine2, "Punch " + juce::String(t.punchPct >= 0.0f ? "+" : "") + juce::String(static_cast<int>(std::round(t.punchPct))) + "%");
-
-                juce::String applyLine3;
-                if (t.satPct >= 2.0f)
-                    appendPart(applyLine3, "Sat " + juce::String(static_cast<int>(std::round(t.satPct))) + "%");
-                if (t.reverbPct >= 1.5f)
-                    appendPart(applyLine3, "FDN Verb " + juce::String(static_cast<int>(std::round(t.reverbPct))) + "%");
-                if (t.delayPct >= 1.5f)
-                    appendPart(applyLine3, "Delay " + juce::String(static_cast<int>(std::round(t.delayPct))) + "%");
-                if (t.doublerPct >= 1.5f)
-                    appendPart(applyLine3, "Doubler " + juce::String(static_cast<int>(std::round(t.doublerPct))) + "%");
-                if (!isMaster && (t.channelFeaturesMask & 1u) != 0)
-                    appendPart(applyLine3, "Lin-Phase 65-Tap EQ");
-                if (!isMaster && (t.channelFeaturesMask & 2u) != 0)
-                    appendPart(applyLine3, "3ms Lookahead");
-                if (isMaster)
-                    appendPart(applyLine3, snap.linearPhaseMasterActive
-                        ? juce::String("3-Band Lin-Glue + 2x/4x ISP Limiter" + juce::String(snap.overSquashGuardActive ? " (Anti-Squash Guard)" : ""))
-                        : juce::String("2x/4x ISP Limiter" + juce::String(snap.overSquashGuardActive ? " (Anti-Squash Guard)" : "")));
-
-                g.setColour(kAccentCyan);
-                g.setFont(juce::FontOptions(11.0f, juce::Font::bold));
-                g.drawText(applyLine1, aBox.removeFromTop(17.0f), juce::Justification::centredLeft, true);
-
-                if (applyLine2.isNotEmpty())
-                {
-                    g.setColour(kAccentGreen);
-                    g.setFont(juce::FontOptions(10.5f));
-                    g.drawFittedText(applyLine2,
-                                     aBox.removeFromTop(applyLine3.isNotEmpty() ? 29.0f : 48.0f).toNearestInt(),
-                                     juce::Justification::topLeft, 2, 0.85f);
-                }
-                if (applyLine3.isNotEmpty())
-                {
-                    g.setColour(kTextMuted);
-                    g.setFont(juce::FontOptions(10.5f));
-                    g.drawFittedText(applyLine3, aBox.toNearestInt(), juce::Justification::topLeft, 2, 0.85f);
-                }
-            }
-        }
-    }
-
-    // Bottom Page Status Legend
-    const int totalPages = std::max(1, (total + kCardsPerPage - 1) / kCardsPerPage);
-    const int curPage = (pageOffset / kCardsPerPage) + 1;
-    g.setColour(kTextMuted);
-    g.setFont(juce::FontOptions(10.5f, juce::Font::bold));
-    g.drawText("Showing " + juce::String(pageOffset + 1) + "-" + juce::String(endIdx) + " of " + juce::String(total)
-               + " linked plugins   (Page " + juce::String(curPage) + "/" + juce::String(totalPages) + "  •  Mouse wheel or Prev/Next to scroll)",
-               inner.removeFromBottom(16.0f), juce::Justification::centredRight);
-}
-
-void AIAutoPanAudioProcessorEditor::MasterSummaryPage::resized()
-{
-    rowActionHits.clear();
-    auto topBar = getLocalBounds().reduced(14, 10).removeFromTop(86).reduced(12, 7);
-    auto topCtrl = topBar.removeFromTop(26);
-    auto rightCluster = topCtrl.removeFromRight(592);
-    backToMixBtn.setBounds(rightCluster.removeFromRight(80));
-    rightCluster.removeFromRight(5);
-    fixAllIssuesBtn.setBounds(rightCluster.removeFromRight(72));
-    rightCluster.removeFromRight(5);
-    reSolveMixBtn.setBounds(rightCluster.removeFromRight(68));
-    rightCluster.removeFromRight(6);
-    nextPageBtn.setBounds(rightCluster.removeFromRight(56));
-    rightCluster.removeFromRight(4);
-    prevPageBtn.setBounds(rightCluster.removeFromRight(56));
-    rightCluster.removeFromRight(8);
-    filterIssuesBtn.setBounds(rightCluster.removeFromRight(64));
-    rightCluster.removeFromRight(4);
-    filterActiveBtn.setBounds(rightCluster.removeFromRight(64));
-    rightCluster.removeFromRight(4);
-    filterAllBtn.setBounds(rightCluster.removeFromRight(54));
-
-    auto botRow = topBar.removeFromBottom(20);
-    auto amRight = botRow.removeFromRight(686);
-    autoMasterResetBtn.setBounds(amRight.removeFromRight(74));
-    amRight.removeFromRight(6);
-    autoMasterMatchBtn.setBounds(amRight.removeFromRight(92));
-    amRight.removeFromRight(6);
-    autoMasterAmtSlider.setBounds(amRight.removeFromRight(116));
-    amRight.removeFromRight(6);
-    masterCharacterBox.setBounds(amRight.removeFromLeft(124));
-    amRight.removeFromLeft(6);
-    blindAutoMasterABBtn.setBounds(amRight.removeFromLeft(80));
-    amRight.removeFromLeft(6);
-    auditionAutoMasterABBtn.setBounds(amRight.removeFromLeft(82));
-    amRight.removeFromLeft(6);
-    preferAutoMasterABBtn.setBounds(amRight.removeFromLeft(82));
-}

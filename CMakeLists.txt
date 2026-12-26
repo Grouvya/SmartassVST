@@ -1,12 +1,16 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(AIAutoPanVST VERSION 1.0.0.13 LANGUAGES C CXX)
+project(AIAutoPanVST VERSION 1.0.0.17 LANGUAGES C CXX)
 
 include(CTest)
 
-option(SMARTASS_BUILD_DEMO_TARGET "Build separate 14-day expiring Demo VST3 & Standalone alongside Full version" ON)
+option(SMARTASS_BUILD_DEMO_TARGET "Build separate 14-day expiring Demo VST3 & Standalone alongside Full version" OFF)
 option(SMARTASS_ENABLE_HOSTED_VST3_TESTS "Register the hosted VST3 integration test" OFF)
 set(SMARTASS_AAX_SDK_PATH "" CACHE PATH "Path to the Avid AAX SDK; when set, an AAX build is added (the SDK is not distributed here)")
+set(SMARTASS_ONNXRUNTIME_PATH "" CACHE PATH "Optional path to ONNX Runtime SDK root (include/ and lib/) for neural role classification")
+if(NOT SMARTASS_ONNXRUNTIME_PATH AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/onnxruntime/include")
+    set(SMARTASS_ONNXRUNTIME_PATH "${CMAKE_CURRENT_SOURCE_DIR}/third_party/onnxruntime")
+endif()
 
 set(SMARTASS_PLUGIN_FORMATS VST3 Standalone)
 if(APPLE)
@@ -22,6 +26,11 @@ endif()
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+
+if(MSVC)
+    # Statically link the MSVC runtime so VST3/Standalone binaries run without a separate VC++ Redistributable.
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
 
 # Add local JUCE 8
 add_subdirectory(third_party/JUCE)
@@ -56,6 +65,7 @@ target_sources(AIAutoPanVST
     PRIVATE
         Source/PluginProcessor.cpp
         Source/PluginEditor.cpp
+        Source/UI/PluginEditorOverlays.cpp
 )
 
 target_include_directories(AIAutoPanVST
@@ -107,6 +117,7 @@ if(SMARTASS_BUILD_DEMO_TARGET)
         PRIVATE
             Source/PluginProcessor.cpp
             Source/PluginEditor.cpp
+            Source/UI/PluginEditorOverlays.cpp
     )
 
     target_include_directories(AIAutoPanVSTDemo
@@ -181,6 +192,7 @@ add_executable(RenderScreenshots EXCLUDE_FROM_ALL
     Tests/RenderScreenshots.cpp
     Source/PluginProcessor.cpp
     Source/PluginEditor.cpp
+    Source/UI/PluginEditorOverlays.cpp
 )
 target_include_directories(RenderScreenshots PRIVATE Source)
 target_compile_definitions(RenderScreenshots PRIVATE
@@ -210,6 +222,40 @@ target_link_libraries(SmartassBatchCLI PRIVATE
     juce::juce_recommended_warning_flags
 )
 
+add_executable(SmartassCalibrationBenchmark Tools/SmartassCalibrationBenchmark.cpp)
+target_include_directories(SmartassCalibrationBenchmark PRIVATE Source)
+target_compile_definitions(SmartassCalibrationBenchmark PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+target_link_libraries(SmartassCalibrationBenchmark PRIVATE
+    juce::juce_audio_utils
+    juce::juce_dsp
+    juce::juce_recommended_config_flags
+    juce::juce_recommended_warning_flags
+)
+if(SMARTASS_ONNXRUNTIME_PATH AND EXISTS "${SMARTASS_ONNXRUNTIME_PATH}/include")
+    foreach(ort_target IN ITEMS AIAutoPanVST AIAutoPanVSTDemo SmartassBatchCLI SmartassCalibrationBenchmark)
+        if(TARGET ${ort_target})
+            target_include_directories(${ort_target} PRIVATE "${SMARTASS_ONNXRUNTIME_PATH}/include")
+            target_compile_definitions(${ort_target} PRIVATE SMARTASS_ENABLE_ONNXRUNTIME=1)
+            target_link_libraries(${ort_target} PRIVATE "${SMARTASS_ONNXRUNTIME_PATH}/lib/onnxruntime.lib")
+        endif()
+    endforeach()
+    if(WIN32 AND EXISTS "${SMARTASS_ONNXRUNTIME_PATH}/lib/onnxruntime.dll")
+        foreach(ort_bin IN ITEMS AIAutoPanVST_Standalone AIAutoPanVST_VST3 AIAutoPanVSTDemo_Standalone AIAutoPanVSTDemo_VST3 SmartassBatchCLI SmartassCalibrationBenchmark)
+            if(TARGET ${ort_bin})
+                if(MSVC)
+                    target_link_options(${ort_bin} PRIVATE "/DELAYLOAD:onnxruntime.dll")
+                    target_link_libraries(${ort_bin} PRIVATE delayimp.lib)
+                endif()
+                add_custom_command(TARGET ${ort_bin} POST_BUILD
+                    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                        "${SMARTASS_ONNXRUNTIME_PATH}/lib/onnxruntime.dll"
+                        "$<TARGET_FILE_DIR:${ort_bin}>/onnxruntime.dll"
+                )
+            endif()
+        endforeach()
+    endif()
+endif()
+
 add_executable(InputFuzzTests Tests/InputFuzzTests.cpp)
 target_include_directories(InputFuzzTests PRIVATE Source)
 target_compile_definitions(InputFuzzTests PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
@@ -232,6 +278,8 @@ if(BUILD_TESTING)
     add_test(NAME AutoMixTelemetryTests COMMAND AutoMixTelemetryTests)
     add_test(NAME AIAutoPanTests COMMAND AIAutoPanTests)
     add_test(NAME RenderScreenshots COMMAND RenderScreenshots)
+    add_test(NAME DurableTrackProposalEdits
+             COMMAND RenderScreenshots --verify-automix-reanalysis-fixes)
     add_test(NAME SmartassBatchCLIHelp COMMAND SmartassBatchCLI --help)
     set_tests_properties(SmartassBatchCLIHelp PROPERTIES PASS_REGULAR_EXPRESSION "SmartassBatchCLI")
     add_test(NAME InputFuzzTests COMMAND InputFuzzTests)

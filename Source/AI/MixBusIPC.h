@@ -524,6 +524,67 @@ public:
 
     bool hasLockIssue() const noexcept { return lockIssue.load(std::memory_order_relaxed); }
 
+    struct PeerVersionMismatchInfo
+    {
+        bool found = false;
+        uint32_t detectedProtocolVersion = 0;
+        bool oppositeEditionDetected = false;
+    };
+
+    // Non-realtime diagnostic probe: detects Smartass VST instances in the same host process
+    // running an incompatible shared-bus protocol version or the opposite edition (Full vs Demo).
+    PeerVersionMismatchInfo detectPeerVersionMismatch() const noexcept
+    {
+        PeerVersionMismatchInfo info;
+#if defined(_WIN32)
+        const uint32_t scopePid = activeScopePid != 0 ? activeScopePid : static_cast<uint32_t>(GetCurrentProcessId());
+        const std::string pidSuffix = "_PID_" + std::to_string(scopePid);
+#if defined(SMARTASS_DEMO_VERSION) && SMARTASS_DEMO_VERSION
+        const std::string selfPrefix = "Local\\AIAutoPanVST_Demo_MixBus_v";
+        const std::string otherPrefix = "Local\\AIAutoPanVST_MixBus_v";
+#else
+        const std::string selfPrefix = "Local\\AIAutoPanVST_MixBus_v";
+        const std::string otherPrefix = "Local\\AIAutoPanVST_Demo_MixBus_v";
+#endif
+        // Check opposite edition at current protocol version first
+        {
+            const std::string otherSameVer = otherPrefix + std::to_string(kVersion) + pidSuffix;
+            if (HANDLE h = OpenFileMappingA(FILE_MAP_READ, FALSE, otherSameVer.c_str()); h != nullptr)
+            {
+                CloseHandle(h);
+                info.found = true;
+                info.detectedProtocolVersion = kVersion;
+                info.oppositeEditionDetected = true;
+                return info;
+            }
+        }
+        // Check adjacent protocol versions (kVersion-15..kVersion+5 excluding kVersion) in same host process
+        for (uint32_t ver = (kVersion > 15 ? kVersion - 15 : 1); ver <= kVersion + 5; ++ver)
+        {
+            if (ver == kVersion)
+                continue;
+            const std::string probeSelf = selfPrefix + std::to_string(ver) + pidSuffix;
+            if (HANDLE h = OpenFileMappingA(FILE_MAP_READ, FALSE, probeSelf.c_str()); h != nullptr)
+            {
+                CloseHandle(h);
+                info.found = true;
+                info.detectedProtocolVersion = ver;
+                return info;
+            }
+            const std::string probeOther = otherPrefix + std::to_string(ver) + pidSuffix;
+            if (HANDLE h = OpenFileMappingA(FILE_MAP_READ, FALSE, probeOther.c_str()); h != nullptr)
+            {
+                CloseHandle(h);
+                info.found = true;
+                info.detectedProtocolVersion = ver;
+                info.oppositeEditionDetected = true;
+                return info;
+            }
+        }
+#endif
+        return info;
+    }
+
     // Lock-free, safe on audio thread
     void publishSidechainEnvelope(bool isKick, bool isLead, float envLinear) noexcept
     {
@@ -1764,6 +1825,7 @@ private:
     {
 #if defined(_WIN32)
         const uint32_t scopePid = (customScopePid != 0) ? customScopePid : static_cast<uint32_t>(GetCurrentProcessId());
+        activeScopePid = scopePid;
         const std::string pidSuffix = "_PID_" + std::to_string(scopePid);
 #if defined(SMARTASS_DEMO_VERSION) && SMARTASS_DEMO_VERSION
         const std::string mutexName = "Local\\AIAutoPanVST_Demo_MixBus_Mutex_v45" + pidSuffix;
@@ -1889,6 +1951,7 @@ private:
     HANDLE poisonHandle = nullptr;
     HANDLE mapHandle = nullptr;
     SharedMixBusState* mappedView = nullptr;
+    uint32_t activeScopePid = 0;
 #endif
 };
 

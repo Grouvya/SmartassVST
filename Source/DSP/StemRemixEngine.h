@@ -139,6 +139,8 @@ public:
         voxHiEnv = 0.001f;
         voxCrossEnv = 0.0f;
         voxPowEnv = 0.001f;
+        voxMidPowEnv = 0.001f;
+        voxSidePowEnv = 0.001f;
         synPocketLoL = synPocketLoR = synPocketHiL = synPocketHiR = 0.0f;
         roomTailGainSmoothed = 1.0f;
         noiseFloorEnv = 0.002f;
@@ -245,14 +247,18 @@ public:
         const float airBandL  = airBand10kAp.processSample(0, airBand6k5Ap.processSample(0, bandHiL * (1.0f - hatMask)));
         const float airBandR  = airBand10kAp.processSample(1, airBand6k5Ap.processSample(1, bandHiR * (1.0f - hatMask)));
 
-        // Stem 2: Vocals / Center Lead (v41.0 Correlation-Guided Mid/Side Extraction in 280 Hz - 4.2 kHz)
+        // Stem 2: Vocals / Center Lead (Wiener M/S Soft Masking + Correlation Focus in 280 Hz - 4.2 kHz)
         const float rawVoxMid  = 0.5f * (voxBandL + voxBandR);
         const float voxBandSide = 0.5f * (voxBandL - voxBandR);
         voxCrossEnv += rmsTrack * (voxBandL * voxBandR - voxCrossEnv);
         voxPowEnv   += rmsTrack * (0.5f * (voxBandL * voxBandL + voxBandR * voxBandR) - voxPowEnv);
+        voxMidPowEnv  += rmsTrack * (rawVoxMid * rawVoxMid - voxMidPowEnv);
+        voxSidePowEnv += rmsTrack * (voxBandSide * voxBandSide - voxSidePowEnv);
         const float voxCorr = std::clamp(voxCrossEnv / (voxPowEnv + 1.0e-6f), -1.0f, 1.0f);
-        const float centerFocus = std::clamp((voxCorr - 0.35f) / 0.65f, 0.0f, 1.0f);
-        float voxMid = rawVoxMid * (1.0f + 0.12f * std::clamp(aiRescueStrength01, 0.0f, 1.0f) * centerFocus);
+        const float wienerCenterMask = std::clamp(voxMidPowEnv / (voxMidPowEnv + voxSidePowEnv + 1.0e-7f), 0.35f, 1.0f);
+        const float centerFocus = std::clamp((voxCorr - 0.35f) / 0.65f, 0.0f, 1.0f) * wienerCenterMask;
+        float voxMid = rawVoxMid * (0.88f + 0.24f * wienerCenterMask)
+                     * (1.0f + 0.12f * std::clamp(aiRescueStrength01, 0.0f, 1.0f) * centerFocus);
 
         // v38.0/v40.0/v41.0: 10-Stem Expansion with Steep 24 dB/oct LR4 Crossovers + Full Phase-Aligned All-Pass
         const float rawMidL = belowVoxL;
@@ -606,6 +612,7 @@ private:
     float voxMudLp = 0.0f, voxHiLp = 0.0f, voxPresLp = 0.0f, voxAdaaPrev = 0.0f;
     float voxLevelEnv = 0.02f, voxHiEnv = 0.001f;
     float voxCrossEnv = 0.0f, voxPowEnv = 0.001f;
+    float voxMidPowEnv = 0.001f, voxSidePowEnv = 0.001f;
     float synPocketLoL = 0.0f, synPocketLoR = 0.0f;
     float synPocketHiL = 0.0f, synPocketHiR = 0.0f;
     float roomTailGainSmoothed = 1.0f;

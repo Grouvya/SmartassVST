@@ -127,6 +127,26 @@ juce::AudioBuffer<float> makeAntiPhaseSynth()
     return b;
 }
 
+juce::AudioBuffer<float> makeVocal()
+{
+    const int n = static_cast<int>(kRate * kSeconds);
+    juce::AudioBuffer<float> b(2, n);
+    for (int i = 0; i < n; ++i)
+    {
+        const double t = static_cast<double>(i) / kRate;
+        const float envelope = static_cast<float>(0.35 + 0.65 * std::pow(
+            0.5 + 0.5 * std::sin(2.0 * kPi * 1.7 * t), 2.0));
+        const float sample = envelope * 0.12f * (
+            0.35f * std::sin(static_cast<float>(2.0 * kPi * 180.0 * t))
+            + 0.28f * std::sin(static_cast<float>(2.0 * kPi * 720.0 * t))
+            + 0.22f * std::sin(static_cast<float>(2.0 * kPi * 1440.0 * t))
+            + 0.15f * std::sin(static_cast<float>(2.0 * kPi * 2880.0 * t)));
+        b.setSample(0, i, sample);
+        b.setSample(1, i, sample);
+    }
+    return b;
+}
+
 bool writeWav(const juce::File& file, const juce::AudioBuffer<float>& audio)
 {
     juce::WavAudioFormat format;
@@ -176,9 +196,29 @@ int main()
     const auto bass = root.getChildFile("bass.wav");
     const auto hats = root.getChildFile("hats.wav");
     const auto pad = root.getChildFile("pad.wav");
+    const auto vocal = root.getChildFile("vocal.wav");
     const bool written = writeWav(kick, makeKick()) && writeWav(bass, makeBass())
-                      && writeWav(hats, makeHats()) && writeWav(pad, makeWidePad());
+                      && writeWav(hats, makeHats()) && writeWav(pad, makeWidePad())
+                      && writeWav(vocal, makeVocal());
     require(written, "synthetic stems were written");
+    {
+        // The live classifier reads this analyzer feature; a pulsed kick and a held bass must separate clearly.
+        const auto pulseRatioOf = [](const juce::AudioBuffer<float>& audio) {
+            SpectralAnalyzer analyzer;
+            analyzer.reset(kRate);
+            constexpr int hostBlock = 256;
+            for (int pos = 0; pos < audio.getNumSamples(); pos += hostBlock)
+                analyzer.pushBlock(audio.getReadPointer(0, pos), audio.getReadPointer(1, pos),
+                                   std::min(hostBlock, audio.getNumSamples() - pos));
+            return analyzer.getLatestFeatures().lowPulseRatio;
+        };
+        const float kickPulse = pulseRatioOf(makeKick());
+        const float bassPulse = pulseRatioOf(makeBass());
+        std::cout << "Low-band pulse ratio: kick " << kickPulse << ", bass " << bassPulse << "\n";
+        require(makeTemporalRoleEvidence(kickPulse, 40).kickPulseStrength > 0.8f
+                    && makeTemporalRoleEvidence(bassPulse, 40).sustainedLowRatio > 0.8f,
+                "the analyzer's low-band pulse ratio separates a pulsed kick from a held bass");
+    }
     const std::vector<juce::File> stems { kick, bass, hats, pad };
     const int inputFileCount = countFiles(root);
     const int scratchBefore = countScratchRenders();
@@ -212,8 +252,8 @@ int main()
         if (kickSummary != nullptr && bassSummary != nullptr)
         {
             require(std::abs(kickSummary->pan) < 0.08f && std::abs(bassSummary->pan) < 0.08f, "kick and bass stay centred");
-            require(isDrumAnchorRole(static_cast<InstrumentRole>(kickSummary->role)),
-                    "the kick is recognised as a low-end drum anchor");
+            require(static_cast<InstrumentRole>(kickSummary->role) == InstrumentRole::Kick,
+                    "temporal low-end evidence distinguishes the pulsed kick from sustained sub material");
             require(isBassFamilyRole(static_cast<InstrumentRole>(bassSummary->role)),
                     "the bass is recognised as part of the bass family");
             require(!kickSummary->reasons.empty() && kickSummary->reasons.front().rfind("Role:", 0) == 0,
@@ -326,6 +366,42 @@ int main()
     require(exportResult.exportedStemFilesCount == static_cast<int>(stems.size())
                 && root.getChildFile("exported_AI_Stems").getNumberOfChildFiles(juce::File::findFiles, "*.wav") == static_cast<int>(stems.size()),
             "closed-loop render with stem export writes every stem");
+
+    BatchRenderOptions variantOptions = options;
+    variantOptions.exportMixVariants = true;
+    const auto variantMaster = root.getChildFile("variants.wav");
+    const auto variantResult = OfflineBatchStemRenderer::renderStemsBatch(
+        { kick, bass, hats, pad, vocal }, variantMaster, variantOptions);
+    require(variantResult.success && variantResult.alternateMixFiles.size() == 3,
+            "alternate mixes render with one approved mix plan");
+    if (variantResult.success)
+        for (const auto& path : variantResult.alternateMixFiles)
+            require(juce::File(path).existsAsFile(), "each alternate mix file is written");
+
+    // New delivery targets (Broadcast -23 LUFS, Vinyl -9 LUFS) + tail padding regression checks.
+    {
+        BatchRenderOptions bcastOpts = options;
+        bcastOpts.loudnessTarget = LoudnessTarget::Broadcast;
+        bcastOpts.exportTailSeconds = 1.0f;
+        const auto bcastFile = root.getChildFile("broadcast_tail.wav");
+        const auto bcastRes = OfflineBatchStemRenderer::renderStemsBatch(stems, bcastFile, bcastOpts);
+        require(bcastRes.success && bcastFile.existsAsFile(), "Broadcast -23 LUFS + 1s tail render succeeds");
+        if (bcastRes.success)
+        {
+            require(bcastRes.masterMaxTruePeakDbTp <= -0.9f, "Broadcast master respects -1.0 dBTP ceiling");
+            require(bcastRes.totalRenderedSamples > first.totalRenderedSamples + 40000,
+                    "1s tail padding extends rendered master duration cleanly");
+        }
+
+        BatchRenderOptions vinylOpts = options;
+        vinylOpts.loudnessTarget = LoudnessTarget::VinylMaster;
+        vinylOpts.genre = GenreProfile::TechnoHouse;
+        const auto vinylFile = root.getChildFile("vinyl_techno.wav");
+        const auto vinylRes = OfflineBatchStemRenderer::renderStemsBatch(stems, vinylFile, vinylOpts);
+        require(vinylRes.success && vinylFile.existsAsFile(), "Vinyl -9 LUFS Techno render succeeds");
+        if (vinylRes.success)
+            require(vinylRes.masterMaxTruePeakDbTp <= -0.9f, "Vinyl master respects -1.0 dBTP ceiling");
+    }
 
     // A cancelled render reports so and leaves no half-written files.
     const auto cancelled = root.getChildFile("cancelled.wav");

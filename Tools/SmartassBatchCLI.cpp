@@ -13,15 +13,19 @@ namespace
 void printUsage()
 {
     std::cout
-        << "SmartassBatchCLI --analyze <stem-folder> --target <club|soundcloud|streaming|video> "
-           "--out <master-file> [--format <wav24|wav16|wav32|flac24>] [--export-stems]\n"
+        << "SmartassBatchCLI --analyze <stem-folder> --target <club|soundcloud|streaming|video|broadcast|vinyl> "
+           "--out <master-file> [--format <wav24|wav16|wav32|flac24>] [--export-stems] [--export-variants]\n"
            "   or: SmartassBatchCLI --input <stem-file> [--input <stem-file> ...] "
            "--target <target> --out <master-file>\n"
            "Options:\n"
            "  --genre <techno|edm|dnb|synthwave|pop|hiphop|rock|cinematic>  Genre profile (default pop)\n"
            "  --closed-loop <0-3>      Measure-and-correct renders (default 1; 0 renders once)\n"
            "  --report <file.json>     Write loudness, stereo, role and per-stem decision details as JSON\n"
+           "  --json-report            Write <out>_qc.json sidecar automatically beside the master render\n"
+           "  --onnx-model <file.onnx> Custom 4-stem ONNX model for single-file neural stem separation\n"
            "  --learned-roles <file>   Apply role corrections saved by the plugin\n"
+           "  --export-variants        Also write instrumental, vocal-up and acapella masters using the same mix plan\n"
+           "  --tail-sec <0-4>         Append 0 to 4 seconds of tail padding so reverb/delay tails decay cleanly\n"
            "  --no-normalize           Skip exact loudness normalization\n"
            "The command analyzes and mixes the selected stems, then writes the master render.\n";
 }
@@ -61,6 +65,10 @@ bool parseTarget(const juce::String& text, aiautopan::LoudnessTarget& target)
         target = aiautopan::LoudnessTarget::Streaming;
     else if (value == "video")
         target = aiautopan::LoudnessTarget::OnlineVideo;
+    else if (value == "broadcast" || value == "r128")
+        target = aiautopan::LoudnessTarget::Broadcast;
+    else if (value == "vinyl")
+        target = aiautopan::LoudnessTarget::VinylMaster;
     else
         return false;
     return true;
@@ -170,8 +178,23 @@ int main(int argc, char* argv[])
         }
         else if (argument == "--export-stems")
             options.exportIndividualStems = true;
+        else if (argument == "--export-variants")
+            options.exportMixVariants = true;
         else if (argument == "--no-normalize")
             options.normalizeExactLufs = false;
+        else if (argument == "--tail-sec")
+        {
+            const auto text = readValue().trim();
+            const int dotCount = text.containsChar('.') ? (text.indexOfChar('.') == text.lastIndexOfChar('.') ? 1 : 2) : 0;
+            const bool validFormat = text.isNotEmpty() && text.containsOnly("0123456789.") && dotCount <= 1 && text != ".";
+            const float sec = validFormat ? text.getFloatValue() : -1.0f;
+            if (!validFormat || !std::isfinite(sec) || sec < 0.0f || sec > 4.0f)
+            {
+                std::cerr << "Invalid --tail-sec value; use a number between 0 and 4.\n";
+                return 2;
+            }
+            options.exportTailSeconds = sec;
+        }
         else if (argument == "--genre")
         {
             if (!parseGenre(readValue(), options.genre))
@@ -200,6 +223,21 @@ int main(int argc, char* argv[])
             }
             reportFile = juce::File(path);
             hasReportFile = true;
+        }
+        else if (argument == "--json-report")
+        {
+            options.exportJsonReport = true;
+        }
+        else if (argument == "--onnx-model")
+        {
+            const auto path = readValue();
+            const juce::File modelFile(path);
+            if (path.isEmpty() || !modelFile.existsAsFile())
+            {
+                std::cerr << "The --onnx-model file is missing: " << path << "\n";
+                return 2;
+            }
+            options.neuralStemModelPath = modelFile.getFullPathName().toStdString();
         }
         else if (argument == "--learned-roles")
         {
@@ -231,6 +269,12 @@ int main(int argc, char* argv[])
         return left.getFullPathName().compareIgnoreCase(right.getFullPathName()) < 0;
     });
 
+    if (options.exportJsonReport && !hasReportFile)
+    {
+        reportFile = outputFile.getSiblingFile(outputFile.getFileNameWithoutExtension() + "_qc.json");
+        hasReportFile = true;
+    }
+
     if (hasReportFile)
     {
         const bool collides = reportFile == outputFile
@@ -258,6 +302,12 @@ int main(int argc, char* argv[])
                   << (result.appliedCorrection.needed ? "correction applied" : "baseline kept") << '\n';
         for (const auto& reason : result.appliedCorrection.reasons)
             std::cout << "  - " << reason << '\n';
+    }
+
+    if (options.exportJsonReport && !hasReportFile)
+    {
+        reportFile = outputFile.getSiblingFile(outputFile.getFileNameWithoutExtension() + "_qc.json");
+        hasReportFile = true;
     }
 
     if (hasReportFile)

@@ -2,6 +2,7 @@
 
 #include "InstrumentClassifier.h"
 #include "MixBusIPC.h"
+#include "ReferenceAnalyzer.h"
 
 #include <algorithm>
 #include <array>
@@ -231,6 +232,121 @@ inline std::vector<TrackDecisionExplanation> explainMixDecisions(
         explanations.push_back(std::move(out));
     }
     return explanations;
+}
+
+// Compares current mix telemetry against a ReferenceProfile and emits a plain-English Mix Recipe Diff.
+inline std::vector<std::string> buildReferenceMixRecipeDiff(const ReferenceProfile& ref,
+                                                            float currentVocalVsInstrDb,
+                                                            float currentBassVsDrumsDb,
+                                                            float currentMidWidth,
+                                                            float currentPlr,
+                                                            float currentReverbDecayMs)
+{
+    using namespace decision_explainer;
+    std::vector<std::string> recipe;
+    if (!ref.valid)
+        return recipe;
+
+    if (ref.hasStemBalance)
+    {
+        const float vDiff = ref.refVocalVsInstrDb - currentVocalVsInstrDb;
+        if (std::abs(vDiff) >= 0.6f)
+            recipe.push_back("Vocal vs. Music: " + number(vDiff, "%+.1f") + " dB to match reference vocal presence");
+        const float bDiff = ref.refBassVsDrumsDb - currentBassVsDrumsDb;
+        if (std::abs(bDiff) >= 0.6f)
+            recipe.push_back("Bass vs. Drums: " + number(bDiff, "%+.1f") + " dB to match reference low-end weight");
+    }
+
+    const float wDiffPct = (ref.band3Width[1] - currentMidWidth) * 100.0f;
+    if (std::abs(wDiffPct) >= 6.0f)
+        recipe.push_back("Mid Width: " + number(wDiffPct, "%+.0f") + "% to match reference stereo spread");
+
+    const float plrDiff = ref.estimatedPlr - currentPlr;
+    if (std::abs(plrDiff) >= 1.0f)
+        recipe.push_back(plrDiff > 0.0f
+            ? ("Dynamic Punch: ease bus compression (" + number(plrDiff, "+%.1f") + " dB crest)")
+            : ("Dynamic Density: tighten bus compression (" + number(plrDiff, "%.1f") + " dB crest)"));
+
+    if (ref.hasRoomProfile)
+    {
+        const float rDiffMs = ref.refReverbDecayMs - currentReverbDecayMs;
+        if (std::abs(rDiffMs) >= 120.0f)
+            recipe.push_back("Reverb Space: " + number(rDiffMs, "%+.0f") + " ms decay to match reference room");
+    }
+    return recipe;
+}
+
+struct BottleneckSummary
+{
+    std::string topBottleneck;
+    int projectedHealthGainPts = 0;
+    std::vector<std::string> actions;
+};
+
+// Ranks mix issues into a single prioritized root-cause bottleneck diagnosis.
+template <typename SolverOut>
+inline BottleneckSummary analyzeMixBottleneck(const SolverOut& sol)
+{
+    BottleneckSummary sum;
+    if (!sol.duplicateStems.empty())
+    {
+        sum.topBottleneck = "Duplicate stem conflict: " + sol.duplicateStems[0].trackA + " & " + sol.duplicateStems[0].trackB;
+        sum.projectedHealthGainPts = 18;
+        sum.actions.push_back("Mute or stereo-spread the duplicate layer.");
+    }
+    else if (sol.kick808CollisionHz > 0.0f)
+    {
+        sum.topBottleneck = "Kick/808 sub collision at " + decision_explainer::hertz(sol.kick808CollisionHz);
+        sum.projectedHealthGainPts = 16;
+        sum.actions.push_back("Apply Kick/808 detangler notch and upward punch shift.");
+    }
+    else if (!sol.mixDoctorFixes.empty())
+    {
+        sum.topBottleneck = sol.mixDoctorFixes[0].issueLabel + " on " + sol.mixDoctorFixes[0].targetTrackName;
+        sum.projectedHealthGainPts = std::min(30, static_cast<int>(sol.mixDoctorFixes.size()) * 12);
+        sum.actions.push_back("Click Fix My Mix to apply " + std::to_string(sol.mixDoctorFixes.size()) + " queued fix(es).");
+    }
+    else if (!sol.pairwiseClashes.empty())
+    {
+        sum.topBottleneck = "Spectral clash: " + sol.pairwiseClashes[0].trackA + " vs " + sol.pairwiseClashes[0].trackB
+                          + " at " + decision_explainer::hertz(sol.pairwiseClashes[0].peakFreqHz);
+        sum.projectedHealthGainPts = 12;
+        sum.actions.push_back("Increase 24-band unmasking or pan separation.");
+    }
+    else
+    {
+        sum.topBottleneck = "No major bottlenecks detected";
+        sum.projectedHealthGainPts = 0;
+        sum.actions.push_back("Mix health is already optimal.");
+    }
+    return sum;
+}
+
+struct MixSessionSnapshot
+{
+    int healthScore = 70;
+    float maskingScore = 0.35f;
+    float stereoCorrelation = 0.85f;
+};
+
+// Summarizes measurable Before -> After session improvements achieved by the AI mix.
+inline std::vector<std::string> buildSessionProgressReport(const MixSessionSnapshot& before,
+                                                         const MixSessionSnapshot& after)
+{
+    using namespace decision_explainer;
+    std::vector<std::string> lines;
+    const int healthDelta = after.healthScore - before.healthScore;
+    lines.push_back("Mix Health: " + std::to_string(before.healthScore) + "% -> "
+                    + std::to_string(after.healthScore) + "% ("
+                    + (healthDelta >= 0 ? "+" : "") + std::to_string(healthDelta) + " pts)");
+    const float maskDeltaPct = (before.maskingScore - after.maskingScore) * 100.0f;
+    if (std::abs(maskDeltaPct) >= 1.0f)
+        lines.push_back("Masking Reduction: " + number(maskDeltaPct, "%+.0f") + "%");
+    const float corrDelta = after.stereoCorrelation - before.stereoCorrelation;
+    if (std::abs(corrDelta) >= 0.02f)
+        lines.push_back("Stereo Correlation: " + number(before.stereoCorrelation, "%.2f")
+                        + " -> " + number(after.stereoCorrelation, "%.2f"));
+    return lines;
 }
 
 } // namespace aiautopan

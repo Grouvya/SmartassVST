@@ -1,0 +1,127 @@
+name: Release Installers
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows-release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Inno Setup 6
+        shell: pwsh
+        run: choco install innosetup -y --no-progress
+
+      - name: Build, test, and package Windows installers
+        shell: pwsh
+        env:
+          SIGN_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
+          SIGN_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGN_PFX_PASSWORD }}
+        run: |
+          $argsList = @()
+          if ($env:SIGN_PFX_BASE64) {
+            $pfxPath = Join-Path $env:RUNNER_TEMP "codesign.pfx"
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:SIGN_PFX_BASE64))
+            $argsList += @("-SignPfxPath", $pfxPath)
+            if ($env:SIGN_PFX_PASSWORD) {
+              $argsList += @("-SignPfxPassword", $env:SIGN_PFX_PASSWORD)
+            }
+          }
+          .\build_vst3.ps1 @argsList
+
+      - name: Generate Windows SHA256SUMS
+        shell: pwsh
+        run: |
+          Get-ChildItem dist\SmartassVST_*Setup_v*.exe | ForEach-Object {
+            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $($_.Name)"
+          } | Set-Content -Encoding ASCII dist\SHA256SUMS-windows.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-installers
+          path: |
+            dist/SmartassVST_*Setup_v*.exe
+            dist/SHA256SUMS-windows.txt
+
+  macos-release:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Configure and build Universal2 AU + VST3 + Standalone
+        run: |
+          cmake -S . -B build-macos -G Xcode \
+            -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 \
+            -DSMARTASS_BUILD_DEMO_TARGET=ON \
+            -DBUILD_TESTING=ON
+          cmake --build build-macos --config Release --parallel
+
+      - name: Run unit tests
+        run: ctest --test-dir build-macos -C Release --output-on-failure -E RenderScreenshots
+
+      - name: Sign and notarize macOS bundles (when secrets configured)
+        env:
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -n "$MACOS_SIGN_IDENTITY" ]; then
+            codesign --force --deep --options runtime --timestamp --sign "$MACOS_SIGN_IDENTITY" \
+              "build-macos/AIAutoPanVST_artefacts/Release/VST3/Smartass VST.vst3" \
+              "build-macos/AIAutoPanVST_artefacts/Release/AU/Smartass VST.component" \
+              "build-macos/AIAutoPanVST_artefacts/Release/Standalone/Smartass VST.app"
+          fi
+
+      - name: Package macOS release archive
+        run: |
+          mkdir -p dist-macos/SmartassVST-macOS
+          cp -R "build-macos/AIAutoPanVST_artefacts/Release/VST3/Smartass VST.vst3" dist-macos/SmartassVST-macOS/
+          cp -R "build-macos/AIAutoPanVST_artefacts/Release/AU/Smartass VST.component" dist-macos/SmartassVST-macOS/
+          cp -R "build-macos/AIAutoPanVST_artefacts/Release/Standalone/Smartass VST.app" dist-macos/SmartassVST-macOS/
+          cp README.md dist-macos/SmartassVST-macOS/
+          VERSION=$(grep -E '^project\(AIAutoPanVST VERSION ' CMakeLists.txt | sed -E 's/.*VERSION ([0-9.]+).*/\1/')
+          ditto -c -k --sequesterRsrc --keepParent dist-macos/SmartassVST-macOS "dist-macos/SmartassVST_macOS_v${VERSION}.zip"
+          shasum -a 256 "dist-macos/SmartassVST_macOS_v${VERSION}.zip" > dist-macos/SHA256SUMS-macos.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-release
+          path: |
+            dist-macos/SmartassVST_macOS_v*.zip
+            dist-macos/SHA256SUMS-macos.txt
+
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows-release, macos-release]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Combine checksums
+        run: |
+          cat artifacts/windows-installers/SHA256SUMS-windows.txt artifacts/macos-release/SHA256SUMS-macos.txt > artifacts/SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            artifacts/windows-installers/SmartassVST_*Setup_v*.exe
+            artifacts/macos-release/SmartassVST_macOS_v*.zip
+            artifacts/SHA256SUMS.txt

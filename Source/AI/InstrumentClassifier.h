@@ -12,6 +12,26 @@
 namespace aiautopan
 {
 
+struct TemporalRoleEvidence
+{
+    float kickPulseStrength = 0.0f;
+    float sustainedLowRatio = 0.0f;
+    float confidence = 0.0f;
+};
+
+// Maps the analyzer's low-band pulse ratio (AudioFeatures::lowPulseRatio) to Kick/Sub evidence.
+// A decaying kick measures roughly 3-5; a held sub or bass line stays close to 1.
+inline TemporalRoleEvidence makeTemporalRoleEvidence(float lowPulseRatio, int lowActiveFrames) noexcept
+{
+    TemporalRoleEvidence evidence;
+    if (lowActiveFrames < 4 || !std::isfinite(lowPulseRatio) || lowPulseRatio <= 0.0f)
+        return evidence;
+    evidence.kickPulseStrength = std::clamp((lowPulseRatio - 1.4f) / 2.0f, 0.0f, 1.0f);
+    evidence.sustainedLowRatio = 1.0f - evidence.kickPulseStrength;
+    evidence.confidence = std::clamp(static_cast<float>(lowActiveFrames) / 12.0f, 0.0f, 1.0f);
+    return evidence;
+}
+
 /**
  * Real-time Radial Basis Function Neural Network (RBF-Net) calibrated for
  * Electronic Music (EDM, House, Techno, DnB, Trance, Synthwave, Trap)
@@ -28,9 +48,12 @@ class InstrumentClassifier
 {
 public:
     static constexpr int kInputDim = 12;
+    static constexpr int kExtendedInputDim = 18;
     static constexpr int kNumClasses = 13; // 13 instrument roles (MasterBus is user-selected)
+    static constexpr float kTemporalPairWeight = 5.0f;
 
-    ClassificationResult classify(const AudioFeatures& f, std::string_view trackName = {}) const noexcept
+    ClassificationResult classify(const AudioFeatures& f, std::string_view trackName = {},
+                                  const TemporalRoleEvidence* temporal = nullptr) const noexcept
     {
         ClassificationResult result;
         if (!f.isActive)
@@ -68,7 +91,39 @@ public:
             if (stereoWidth > 0.35f && (roleC == InstrumentRole::SupersawChords || roleC == InstrumentRole::PadFXRiser))
                 logit += 0.30f;
 
+            // Extended acoustic-temporal priors (spectral tilt, PLR dynamics, band-wise stereo width)
+            if (f.dynamicRangePlr > 13.0f && (roleC == InstrumentRole::Kick || roleC == InstrumentRole::SnareClap || roleC == InstrumentRole::PluckArp))
+                logit += 0.22f;
+            if (f.dynamicRangePlr < 7.5f && (roleC == InstrumentRole::SupersawChords || roleC == InstrumentRole::PadFXRiser || roleC == InstrumentRole::BassReese))
+                logit += 0.20f;
+            if (f.band3Corr[2] < 0.55f && f.band3Corr[0] > 0.85f && (roleC == InstrumentRole::SupersawChords || roleC == InstrumentRole::VocalLead))
+                logit += 0.18f;
+            if (f.spectralTiltDb > 2.5f && (roleC == InstrumentRole::HiHatPerc || roleC == InstrumentRole::SnareClap))
+                logit += 0.22f;
+
             logits[static_cast<size_t>(c)] = logit;
+        }
+
+        // Envelope evidence only decides between Kick and Sub/808: their combined probability is preserved,
+        // so a sustained bass guitar or Reese is never pulled into Sub/808 by this cue.
+        if (temporal != nullptr && std::isfinite(temporal->confidence) && temporal->confidence > 0.0f)
+        {
+            const float kickEvidence = std::isfinite(temporal->kickPulseStrength)
+                ? std::clamp(temporal->kickPulseStrength, 0.0f, 1.0f) : 0.0f;
+            const float subEvidence = std::isfinite(temporal->sustainedLowRatio)
+                ? std::clamp(temporal->sustainedLowRatio, 0.0f, 1.0f) : 0.0f;
+            const float temporalBias = kTemporalPairWeight * std::clamp(temporal->confidence, 0.0f, 1.0f)
+                                     * (kickEvidence - subEvidence);
+            auto& kickLogit = logits[static_cast<size_t>(InstrumentRole::Kick)];
+            auto& subLogit = logits[static_cast<size_t>(InstrumentRole::Sub808)];
+            const float pairMax = std::max(kickLogit, subLogit);
+            const float pairLogSum = pairMax + std::log(std::exp(kickLogit - pairMax) + std::exp(subLogit - pairMax));
+            const float kickVsSub = kickLogit - subLogit + 2.0f * temporalBias;
+            const auto softplus = [](float v) noexcept {
+                return v > 0.0f ? v + std::log1p(std::exp(-v)) : std::log1p(std::exp(v));
+            };
+            kickLogit = pairLogSum - softplus(-kickVsSub);
+            subLogit = pairLogSum - softplus(kickVsSub);
         }
 
         // The user's own past corrections pull similar-sounding material toward the corrected role.
@@ -83,12 +138,29 @@ public:
             maxLogit = std::max(maxLogit, logit);
 
         const int nameHint = roleHintFromTrackName(trackName);
-        if (nameHint >= 0)
+        const float lowEnergy = f.bandEnergies[0] + f.bandEnergies[1];
+        const auto hintRole = static_cast<InstrumentRole>(std::max(0, nameHint));
+        const bool lowRoleMismatch = (hintRole == InstrumentRole::Kick || hintRole == InstrumentRole::Sub808)
+                                  && lowEnergy < 0.25f;
+        const bool midRoleMismatch = (hintRole == InstrumentRole::SupersawChords || hintRole == InstrumentRole::PluckArp
+                                      || hintRole == InstrumentRole::VocalLead
+                                      || hintRole == InstrumentRole::BackingVocals
+                                      || hintRole == InstrumentRole::ChoirEnsemble
+                                      || hintRole == InstrumentRole::LeadSynth
+                                      || hintRole == InstrumentRole::PadFXRiser
+                                      || hintRole == InstrumentRole::FluteWoodwinds
+                                      || hintRole == InstrumentRole::HarpPlucked
+                                      || hintRole == InstrumentRole::OrganRhodes
+                                      || hintRole == InstrumentRole::BrassHorns
+                                      || hintRole == InstrumentRole::StringsSolo)
+                                  && lowEnergy > 0.70f;
+        if (nameHint >= 0 && nameHint < kNumClasses)
         {
             const size_t hintIndex = static_cast<size_t>(nameHint);
+            const float maxGap = (hintRole == InstrumentRole::PadFXRiser) ? 9.5f : 4.5f;
             const float audioGap = maxLogit - logits[hintIndex];
-            if (audioGap < 0.9f)
-                logits[hintIndex] += 0.45f * (1.0f - audioGap / 0.9f);
+            if (!lowRoleMismatch && !midRoleMismatch && audioGap < maxGap)
+                logits[hintIndex] += std::max(0.45f * (1.0f - audioGap / 1.8f), audioGap + 0.35f);
         }
 
         float expSum = 0.0f;
@@ -124,7 +196,9 @@ public:
             secondProb *= tailScale;
         }
 
-        result.role = static_cast<InstrumentRole>(bestIdx);
+        result.role = (nameHint >= kNumClasses && !lowRoleMismatch && !midRoleMismatch)
+                        ? hintRole
+                        : static_cast<InstrumentRole>(bestIdx);
         result.confidence = bestProb;
         result.margin = std::max(0.0f, bestProb - secondProb);
         return result;
@@ -138,6 +212,25 @@ public:
             f.bandEnergies[0], f.bandEnergies[1], f.bandEnergies[2], f.bandEnergies[3],
             f.bandEnergies[4], f.bandEnergies[5], f.bandEnergies[6], f.bandEnergies[7],
             f.centroidNorm, f.flatness, f.transientRatio, stereoWidth
+        };
+    }
+
+    // Extended 18-D feature vector adding tonal tilt, dynamic crest/PLR, pitch, band-split width, and resonance.
+    static std::array<float, kExtendedInputDim> extractExtendedFeatureVector(const AudioFeatures& f) noexcept
+    {
+        const auto base = extractFeatureVector(f);
+        const float tiltNorm = std::clamp((f.spectralTiltDb + 18.0f) / 36.0f, 0.0f, 1.0f);
+        const float plrNorm = std::clamp(f.dynamicRangePlr / 24.0f, 0.0f, 1.0f);
+        const float pitchNorm = (f.fundamentalHz > 20.0f)
+            ? std::clamp(std::log2(f.fundamentalHz / 32.0f) / 5.0f, 0.0f, 1.0f)
+            : 0.0f;
+        const float lowWidth = std::clamp(1.0f - std::max(0.0f, f.band3Corr[0]), 0.0f, 1.0f);
+        const float highWidth = std::clamp(1.0f - std::max(0.0f, f.band3Corr[2]), 0.0f, 1.0f);
+        const float resNorm = std::clamp(f.resonanceSeverity, 0.0f, 1.0f);
+        return {
+            base[0], base[1], base[2], base[3], base[4], base[5], base[6], base[7],
+            base[8], base[9], base[10], base[11],
+            tiltNorm, plrNorm, pitchNorm, lowWidth, highWidth, resNorm
         };
     }
 
@@ -195,17 +288,32 @@ public:
             return true;
         };
 
+        const bool isBackingVocalName = has({ "backing", "bgv", "bv", "harmony", "harmonies", "adlib", "adlibs", "doubles" });
+        const bool isChoirName = has({ "choir" });
+        const bool isLeadSynthName = has({ "lead" }) && has({ "synth", "solo" });
+        const bool isElectricBassName = has({ "bass" }) && has({ "electric", "live", "finger", "slap" });
+        const bool isAcousticGtrName = has({ "acoustic" }) && has({ "guitar", "gtr" });
+        const bool isElectricGtrName = has({ "electric", "elec" }) && has({ "guitar", "gtr" });
         if (!consider(has({ "kick" }), InstrumentRole::Kick)
             || !consider(has({ "sub", "808" }), InstrumentRole::Sub808)
-            || !consider(has({ "bass", "reese" }), InstrumentRole::BassReese)
-            || !consider(has({ "vocal", "vox", "voice", "singer", "choir" }), InstrumentRole::VocalLead)
+            || !consider(isElectricBassName, InstrumentRole::ElectricBass)
+            || !consider(!isElectricBassName && has({ "bass", "reese" }), InstrumentRole::BassReese)
+            || !consider(isBackingVocalName, InstrumentRole::BackingVocals)
+            || !consider(!isBackingVocalName && !isChoirName && !isLeadSynthName && has({ "vocal", "vox", "voice", "singer" }), InstrumentRole::VocalLead)
+            || !consider(!isBackingVocalName && isChoirName, InstrumentRole::ChoirEnsemble)
+            || !consider(isLeadSynthName, InstrumentRole::LeadSynth)
             || !consider(has({ "snare", "clap" }), InstrumentRole::SnareClap)
             || !consider(has({ "pluck", "arp", "arpeggio" }), InstrumentRole::PluckArp)
-            || !consider(has({ "supersaw", "synth" }), InstrumentRole::SupersawChords)
+            || !consider(!isLeadSynthName && has({ "supersaw", "synth" }), InstrumentRole::SupersawChords)
             || !consider(has({ "hat", "hihat", "cymbal" }), InstrumentRole::HiHatPerc)
-            || !consider(has({ "pad", "riser", "ambience", "fx" }), InstrumentRole::PadFXRiser)
+            || !consider(!isChoirName && has({ "pad", "riser", "ambience", "fx", "sfx", "sweep", "uplifter", "downlifter", "impact" }), InstrumentRole::PadFXRiser)
             || !consider(has({ "piano", "keys" }), InstrumentRole::PianoKeys)
-            || !consider(has({ "guitar", "gtr" }), InstrumentRole::Guitar)
+            || !consider(has({ "organ", "rhodes", "wurlitzer", "ep" }), InstrumentRole::OrganRhodes)
+            || !consider(isAcousticGtrName, InstrumentRole::AcousticGuitar)
+            || !consider(isElectricGtrName, InstrumentRole::ElectricGuitar)
+            || !consider(!isAcousticGtrName && !isElectricGtrName && has({ "guitar", "gtr" }), InstrumentRole::Guitar)
+            || !consider(has({ "flute", "woodwind", "woodwinds", "sax", "saxophone", "clarinet", "oboe" }), InstrumentRole::FluteWoodwinds)
+            || !consider(has({ "harp" }), InstrumentRole::HarpPlucked)
             || !consider(has({ "strings", "brass", "horns" }), InstrumentRole::StringsBrass)
             || !consider(has({ "drum", "drums", "percussion", "perc" }), InstrumentRole::DrumLoop))
             return -1;

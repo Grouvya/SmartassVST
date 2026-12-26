@@ -12,6 +12,20 @@ inline bool renderStandaloneTransport(const float* sourceLeft, const float* sour
                                       int outputSamples, double sourceStep, bool loop,
                                       double& position) noexcept
 {
+    if (sourceLeft == nullptr || sourceRight == nullptr || outputLeft == nullptr || outputRight == nullptr
+        || sourceSamples <= 0 || outputSamples <= 0)
+    {
+        if (outputLeft != nullptr && outputSamples > 0)
+            std::fill(outputLeft, outputLeft + outputSamples, 0.0f);
+        if (outputRight != nullptr && outputSamples > 0)
+            std::fill(outputRight, outputRight + outputSamples, 0.0f);
+        return false;
+    }
+    if (!std::isfinite(position) || position < 0.0)
+        position = 0.0;
+    if (!std::isfinite(sourceStep) || sourceStep < 0.0)
+        sourceStep = 0.0;
+
     const double length = static_cast<double>(sourceSamples);
     for (int i = 0; i < outputSamples; ++i)
     {

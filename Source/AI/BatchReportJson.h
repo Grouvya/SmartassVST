@@ -40,6 +40,7 @@ inline juce::String buildBatchReportJson(const BatchRenderResult& result,
     root->setProperty("targetLufs", number(getLoudnessTargetLufs(options.loudnessTarget), 1));
     root->setProperty("sampleRate", result.sampleRate);
     root->setProperty("stemCount", result.renderedStemCount);
+    root->setProperty("alternateMixFiles", strings(result.alternateMixFiles));
 
     juce::Array<juce::var> inputNames;
     for (const auto& input : inputs)
@@ -51,6 +52,8 @@ inline juce::String buildBatchReportJson(const BatchRenderResult& result,
     loudness->setProperty("loudnessRangeLu", number(result.masterLoudnessRangeLu, 2));
     loudness->setProperty("truePeakDbTp", number(result.masterMaxTruePeakDbTp, 2));
     loudness->setProperty("samplePeakDbfs", number(v.maxSamplePeakDbfs, 2));
+    loudness->setProperty("limitedByPeakCeiling", result.loudnessLimitedByPeak);
+    loudness->setProperty("targetShortfallLu", number(result.loudnessShortfallLu, 2));
     root->setProperty("loudness", juce::var(loudness));
 
     auto* stereo = new juce::DynamicObject();
@@ -99,6 +102,33 @@ inline juce::String buildBatchReportJson(const BatchRenderResult& result,
     root->setProperty("stems", stems);
 
     return juce::JSON::toString(rootVar, false);
+}
+
+// Normalizes messy DAW stem names (e.g. "Audio 14_bip_v2") into role-tagged export names ("03_VocalLead").
+inline std::string normalizeStemExportName(int index1Based, InstrumentRole role, std::string_view rawName)
+{
+    const char* roleName = getRoleProfile(role).name;
+    std::string cleanRole;
+    for (const char* p = roleName; p != nullptr && *p != '\0'; ++p)
+    {
+        if ((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9'))
+            cleanRole.push_back(*p);
+    }
+    if (cleanRole.empty())
+        cleanRole = std::string(rawName);
+    const int idx = std::max(1, index1Based);
+    const std::string prefix = (idx < 10 ? "0" : "") + std::to_string(idx) + "_";
+    return prefix + cleanRole;
+}
+
+inline std::string buildBatchMetadataLine(std::string_view stemName,
+                                          InstrumentRole role,
+                                          double bpm,
+                                          float lufs)
+{
+    return std::string(stemName) + " | Role=" + getRoleProfile(role).name
+         + " | BPM=" + std::to_string(static_cast<int>(std::round(bpm)))
+         + " | LUFS=" + juce::String(lufs, 1).toStdString();
 }
 
 } // namespace aiautopan

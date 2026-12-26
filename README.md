@@ -1,12 +1,12 @@
-# Smartass VST 1.0.0.13
+# Smartass VST 1.0.0.17
 
-**Smartass VST** by [Grouvya!](https://grouvya.site/#apps) is an AI-assisted mixing and mastering plug-in and standalone app. Link tracks in your DAW to review suggested gain, pan, EQ and compression changes, or mix a folder of stems offline and measure the finished master.
+**Smartass VST** by [Grouvya!](https://grouvya.site/#apps) is an AI-assisted mixing and mastering plug-in and standalone app. Link tracks in your DAW to review suggested gain, pan, EQ and compression changes, or mix a folder of stems offline (or separate a single stereo mix via ONNX neural 4-stem separation) and measure the finished master.
 
 ## Download for Windows x64
 
-**[Download the full installer](https://github.com/Grouvya/SmartassVST/releases/download/v1.0.0.13/SmartassVST_Setup_v1.0.0.13.exe)** · [Release notes and SHA-256](https://github.com/Grouvya/SmartassVST/releases/tag/v1.0.0.13) · [All releases](https://github.com/Grouvya/SmartassVST/releases)
+**[Download the full installer](https://github.com/Grouvya/SmartassVST/releases/download/v1.0.0.17/SmartassVST_Setup_v1.0.0.17.exe)** · [Release notes and SHA-256](https://github.com/Grouvya/SmartassVST/releases/tag/v1.0.0.17) · [All releases](https://github.com/Grouvya/SmartassVST/releases)
 
-The installer is unsigned. Compare the file's SHA-256 with the checksum in the release notes before running it. Install the [Microsoft Visual C++ x64 Redistributable](https://aka.ms/vc14/vc_redist.x64.exe) first if it is missing or out of date. It is not bundled.
+The installer is unsigned. Compare the file's SHA-256 with the checksum in the release notes before running it. The Microsoft Visual C++ runtime is statically linked — no separate redistributable download is required on 64-bit Windows 10/11.
 
 Close your DAW, run the installer and choose **Full installation** (VST3 and standalone) or **VST3 Plugin only**. The plug-in installs to `C:\Program Files\Common Files\VST3\Smartass VST.vst3`. Rescan VST3 plug-ins in your DAW if needed.
 
@@ -19,23 +19,28 @@ Close your DAW, run the installer and choose **Full installation** (VST3 and sta
 3. Review each proposed change. Tracks with a role score below 50% start excluded. Check the role and explicitly include any of those tracks you want to change, then choose **Apply Selected** or **Apply + Master**.
 4. Listen to the result, export a bounce and use **Menu → Verify Completed Render** to check loudness, true peak and mono compatibility.
 
-**Without a DAW:** Drag 2–32 aligned mono or stereo stems, or their folder, into the standalone app. Select WAV or FLAC and save the master outside the input folder. The 24-bit options can also export the processed stems.
+**Without a DAW:** Drag 2–32 aligned mono or stereo stems, their folder, or a single stereo mix (for Neural 4-Stem Separation) into the standalone app. Select WAV or FLAC and save the master outside the input folder. The 24-bit options can also export the processed stems and a machine-readable `_qc.json` report.
 
-![Stage view showing linked tracks, role confidence and stereo placement](docs/images/smartass-vst-pro-studio.png)
+![Stage view showing linked tracks, arrangement density, role confidence and stereo placement](docs/images/SmartassVST_1_ProStudioView.png)
 
-## What's new since 1.0.0.1
+## What's new in 1.0.0.17
 
-- **Track balance and review.** Gain proposals use active audio levels and available loudness and peak measurements. Adjust proposal strength per track, inspect the reasons, and check which linked instances received the changes.
-- **Local role learning.** Manual corrections in the role selector or mixer can influence future classifications of similar sounds. The plug-in saves feature values and labels, not audio, in `Documents\SmartassVST\LearnedRoleCorrections.txt`. Clear them with **Menu → Advanced Processing → Studio Assistants → Forget Learned Role Corrections**.
-- **Section control.** Edit the Drop, Breakdown and Buildup timeline. In **Dynamics**, `SECTION EVEN` controls how strongly to compensate for changes relative to each track's average, and `SECTION TOL` sets how many dB to leave alone. These controls affect measured corrections in dynamic mixes, not all section trims.
-- **Group-aware masking.** The solver reduces the masking weight between eligible tracks in the same stem group by 25%. Drum anchors, bass, lead roles and buses retain the full setting.
-- **Measured exports.** The offline renderer can retry when it detects mono cancellation, clipping or excessive true peak. It keeps a correction only when the combined technical penalty improves. This does not guarantee the loudness target, peak ceiling or a better-sounding mix.
-- **Batch automation.** The [command-line renderer](#batch-rendering-from-the-command-line) supports genre profiles, optional learned roles, corrective passes and JSON reports with per-stem decisions.
+- **4-Rule Simultaneous Pairwise Sidechain Bank & Spectrum Overlay.** Up to four active track-to-track dynamic sidechain rules (`SC1`–`SC4`) run simultaneously in the DSP engine and render as live frequency/Q/GR bell notches directly on the spectrum display.
+- **Arrangement Density & Groove Timing HUD.** Real-time Stage **Density** pill (`SPARSE` / `BALANCED` / `DENSE` with active mid-track count and HPF/width choreography) plus BPM-locked sidechain release (`ms`) telemetry.
+- **Standalone Key/BPM Pinning.** Click the header Key/BPM pill to manually pin a musical key root and BPM override (or reset to auto detection), persisted in DAW project state.
+- **Section Timeline LUFS Offsets, Templates & JSON.** Per-section `lufsOffsetDb` (`[-6.0, +3.0]` LU) targets render on the Master Summary loudness timeline graph, with built-in arrangement templates (*EDM 16/16/32 Drop*, *Pop Verse-Chorus*) and `.json` import/export.
+- **Mix Snapshot Bank Persistence, Rename & Live Diff.** Four DAW-state-persistent snapshot slots (`A–D`) with custom labels, live gain/width diff summaries, and rapid `Ctrl+1..4` recall (`Ctrl+B` for Pre/Post AutoMix A/B).
+- **Natural-Language Mix Prompt Undo & History.** Automatic pre-prompt parameter backup (`Undo Last`), quick-history dropdown, and plain-English mix steering.
+- **Custom ONNX Model Pickers & Neural Stem Persistence.** Choose custom `.onnx` models for 4-stem separation (with remembered path & export preferences in `BatchStemInspectorDialog`), `OnnxRoleClassifier`, and `OnnxMixRegressor`.
+- **Codec Artifacts Delta Mode & One-Click QC Reports.** Audition `Orig − Encoded` artifacts (`Codec Preview`), export `_qc.json` from both the GUI Batch Inspector and `SmartassBatchCLI` (`--json-report`, `--onnx-model`), and copy or save Session Diagnostics in one click.
+- **Per-Section Problem-Spot Auto-Fix & Surgical Band Presets.** Fix Whole Mix, Drop, Breakdown, or Buildup directly from the Problem-Spot Finder, and protect vocal presence (`2.5–4 kHz`) or clear surgical band pins in one click.
 
 <details>
-<summary>Show the Dynamics controls</summary>
+<summary>Show Tone, Dynamics, and Space views</summary>
 
-![Dynamics view with Section Even and Section Tol at the right](docs/images/smartass-vst-dynamics.png)
+![Tone & EQ view](docs/images/SmartassVST_2_ToneEQView.png)
+![Dynamics view with Section Even and Section Tol at the right](docs/images/SmartassVST_3_DynamicsView.png)
+![Space & 4-Stem view](docs/images/SmartassVST_4_Space4StemView.png)
 
 </details>
 
@@ -155,8 +160,11 @@ The optional **Local 4x True-Peak Limiter** uses the plugin's four-phase reconst
 | `--genre` | `techno`, `edm`, `dnb`, `synthwave`, `pop` (default), `hiphop`, `rock` or `cinematic` |
 | `--format` | `wav24`, `wav16`, `wav32` (float) or `flac24` |
 | `--export-stems` | Also write processed stems to an `<output-name>_AI_Stems` folder. |
+| `--export-variants` | Write instrumental, vocal-up and acapella masters using the same approved mix plan. Vocal variants are unavailable when vocal roles are ambiguous. |
 | `--closed-loop` | Allow 0–3 corrective passes after the first render. Default: 1. Use 0 to render and measure just once. |
 | `--report <file.json>` | Write loudness, peaks, stereo measurements, corrective passes and per-stem mix decisions with reasons (schema version 1). |
+| `--json-report` | Automatically write an `<output-name>_qc.json` sidecar report beside the master render. |
+| `--onnx-model <file.onnx>` | Optional 4-stem ONNX model for single-file neural stem separation. |
 | `--learned-roles <file>` | Apply the plug-in's saved role corrections. The CLI does not load them by default. |
 | `--no-normalize` | Skip loudness normalization. |
 
@@ -170,7 +178,7 @@ The project uses C++20 and the included JUCE 8 sources. Install Visual Studio 20
 .\build_vst3.ps1
 ```
 
-The script checks the release binary versions before packaging. It creates the full installer at `dist\SmartassVST_Setup_v1.0.0.13.exe` and a separate demo installer. Only the full installer is attached to this GitHub release. Use `-SkipInstaller` to build without Inno Setup.
+The source build version is 1.0.0.17. The script checks the release binary versions before packaging and creates the full installer at `dist\SmartassVST_Setup_v1.0.0.17.exe` plus a separate demo installer. Use `-SkipInstaller` to build without Inno Setup.
 
 The Windows release contains VST3 and standalone binaries. CMake also enables AU on macOS. AAX requires a separately installed Avid SDK and `-DSMARTASS_AAX_SDK_PATH=<path>`. Neither AU nor AAX is included in this release.
 

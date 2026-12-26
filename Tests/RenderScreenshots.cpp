@@ -653,6 +653,147 @@ int main(int argc, char* argv[])
         choices = master->getPendingWholeSongTrackChoices();
         if (choices.size() != 2 || choices[1].roleName != vocalName || !choices[1].included)
             return 1;
+        const auto findQuietChoice = [](const auto& pendingChoices) {
+            return std::find_if(pendingChoices.begin(), pendingChoices.end(),
+                [](const auto& choice) { return choice.targetInstanceId == 43; });
+        };
+        auto quietChoice = findQuietChoice(choices);
+        if (quietChoice == choices.end()
+            || !master->setPendingWholeSongTrackProposalProfile(
+                quietChoice->reviewRevision, quietChoice->targetInstanceId, 2))
+        {
+            std::cerr << "FAIL: per-track profile edit was rejected\n";
+            return 1;
+        }
+        choices = master->getPendingWholeSongTrackChoices();
+        quietChoice = findQuietChoice(choices);
+        if (quietChoice == choices.end()
+            || !master->setPendingWholeSongTrackProposalStrength(
+                quietChoice->reviewRevision, quietChoice->targetInstanceId, 65))
+        {
+            std::cerr << "FAIL: per-track strength edit was rejected\n";
+            return 1;
+        }
+        choices = master->getPendingWholeSongTrackChoices();
+        quietChoice = findQuietChoice(choices);
+        if (quietChoice == choices.end()
+            || !master->setPendingWholeSongTrackIncluded(
+                quietChoice->reviewRevision, quietChoice->targetInstanceId, false))
+        {
+            std::cerr << "FAIL: per-track inclusion edit was rejected\n";
+            return 1;
+        }
+        choices = master->getPendingWholeSongTrackChoices();
+        quietChoice = findQuietChoice(choices);
+        AIAutoPanTestAccess::setLiveRole(*master, 43, InstrumentRole::PluckArp, 0.0f, 0);
+        if (!master->reSolveCachedWholeSongAutoMix())
+            return 1;
+        choices = master->getPendingWholeSongTrackChoices();
+        quietChoice = findQuietChoice(choices);
+        if (quietChoice == choices.end() || quietChoice->proposalProfile != 2
+            || quietChoice->proposalStrengthPct != 65 || quietChoice->included)
+        {
+            std::cerr << "FAIL: per-track edits did not survive re-solving\n";
+            return 1;
+        }
+
+        juce::MemoryBlock savedState;
+        master->getStateInformation(savedState);
+        auto restoredMaster = std::make_unique<AIAutoPanAudioProcessor>();
+        restoredMaster->setStateInformation(savedState.getData(), static_cast<int>(savedState.getSize()));
+        AIAutoPanTestAccess::finalizeLevelFixture(*restoredMaster, 0.02f, 0.02f, -90.0f);
+        const auto restoredChoices = restoredMaster->getPendingWholeSongTrackChoices();
+        const auto restoredQuietChoice = findQuietChoice(restoredChoices);
+        if (restoredQuietChoice == restoredChoices.end() || restoredQuietChoice->proposalProfile != 2
+            || restoredQuietChoice->proposalStrengthPct != 65 || restoredQuietChoice->included)
+        {
+            std::cerr << "FAIL: per-track edits did not survive project-state restore\n";
+            return 1;
+        }
+        const int defaultProfile = std::clamp(static_cast<int>(
+            restoredMaster->getAPVTS().getRawParameterValue("autoMixProposalProfile")->load()), 0, 2);
+        if (defaultProfile == 2
+            || !restoredMaster->setPendingWholeSongProposalProfile(restoredQuietChoice->reviewRevision, 0)
+            || !restoredMaster->reSolveCachedWholeSongAutoMix())
+        {
+            std::cerr << "FAIL: all-tracks profile change or re-solve was rejected\n";
+            return 1;
+        }
+        const auto replacedChoices = restoredMaster->getPendingWholeSongTrackChoices();
+        const auto replacedQuietChoice = findQuietChoice(replacedChoices);
+        if (replacedQuietChoice == replacedChoices.end() || replacedQuietChoice->proposalProfile != defaultProfile
+            || replacedQuietChoice->proposalStrengthPct != 65 || replacedQuietChoice->included)
+        {
+            std::cerr << "FAIL: an all-tracks profile did not replace the saved per-track profile\n";
+            return 1;
+        }
+
+        auto sectionMaster = std::make_unique<AIAutoPanAudioProcessor>();
+        MixTrackSnapshot sectionTrack;
+        sectionTrack.instanceId = 0x8000000000002329ull; // real instance IDs often have the top bit set
+        sectionTrack.trackName = "Durable section track";
+        sectionTrack.role = InstrumentRole::VocalLead;
+        sectionTrack.roleConfidence = 0.9f;
+        sectionTrack.isActive = true;
+        sectionTrack.rmsLinear = 0.1f;
+        sectionTrack.rmsDb = -20.0f;
+        sectionTrack.bandEnergies.fill(0.125f);
+        sectionTrack.bands24.fill(0.2f);
+        SolverSettings sectionSettings;
+        sectionSettings.sectionStats.resize(1);
+        sectionSettings.sectionStats[0].activeFrames = 100;
+        sectionSettings.sectionStats[0].sectionFrames[0] = 50;
+        sectionSettings.sectionStats[0].sectionFrames[1] = 50;
+        sectionSettings.sectionStats[0].activeFrac[0] = 0.5f;
+        sectionSettings.sectionStats[0].activeFrac[1] = 0.5f;
+        sectionSettings.dynamicAutoMixMode = true;
+        if (!AIAutoPanTestAccess::stage(*sectionMaster, sectionTrack, sectionSettings))
+            return 1;
+        AIAutoPanTestAccess::setStagedSections(*sectionMaster);
+        auto sectionChoices = sectionMaster->getPendingWholeSongTrackChoices();
+        if (sectionChoices.size() != 1 || !sectionChoices[0].hasEditableSections)
+            return 1;
+        auto sectionEdit = sectionChoices[0].sections[0];
+        sectionEdit.gainDb = 0.5f;
+        sectionEdit.tailScale = 1.1f;
+        if (!sectionMaster->setPendingSectionSettings(
+                sectionChoices[0].reviewRevision, sectionTrack.instanceId, 0, sectionEdit, 700.0f))
+            return 1;
+        juce::MemoryBlock sectionState;
+        sectionMaster->getStateInformation(sectionState);
+        auto restoredSectionMaster = std::make_unique<AIAutoPanAudioProcessor>();
+        restoredSectionMaster->setStateInformation(
+            sectionState.getData(), static_cast<int>(sectionState.getSize()));
+        if (!AIAutoPanTestAccess::stage(*restoredSectionMaster, sectionTrack, sectionSettings))
+            return 1;
+        sectionChoices = restoredSectionMaster->getPendingWholeSongTrackChoices();
+        if (sectionChoices.size() != 1 || !sectionChoices[0].hasEditableSections
+            || std::abs(sectionChoices[0].sections[0].gainDb - sectionEdit.gainDb) > 0.001f
+            || std::abs(sectionChoices[0].sections[0].tailScale - sectionEdit.tailScale) > 0.001f
+            || std::abs(sectionChoices[0].sectionTransitionMs - 700.0f) > 0.001f)
+        {
+            std::cerr << "FAIL: per-section edits did not survive project-state restore and re-solving\n";
+            return 1;
+        }
+
+        // Switching mix slots restores a snapshot; project-level rules and saved edits must not roll back.
+        TrackMaskingRule slotRule;
+        slotRule.priorityTrackId = 0x8000000000000101ull;
+        slotRule.yieldingTrackId = 0x8000000000000102ull;
+        slotRule.priorityTrackName = "Slot priority";
+        slotRule.yieldingTrackName = "Slot yielding";
+        restoredSectionMaster->selectMixSlot(1);
+        if (!restoredSectionMaster->setTrackMaskingRule(slotRule))
+            return 1;
+        restoredSectionMaster->selectMixSlot(0);
+        AIAutoPanTestAccess::stage(*restoredSectionMaster, sectionTrack, sectionSettings);
+        sectionChoices = restoredSectionMaster->getPendingWholeSongTrackChoices();
+        if (restoredSectionMaster->getTrackMaskingRules().size() != 1 || sectionChoices.size() != 1
+            || std::abs(sectionChoices[0].sections[0].gainDb - sectionEdit.gainDb) > 0.001f)
+        {
+            std::cerr << "FAIL: a mix-slot switch rolled back masking rules or saved track edits\n";
+            return 1;
+        }
 
         auto learner = std::make_unique<AIAutoPanAudioProcessor>();
         MixTrackSnapshot track;

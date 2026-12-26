@@ -5,6 +5,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstring>
 
 namespace aiautopan
 {
@@ -35,7 +36,16 @@ public:
             reset();
         activePreset = preset;
         constexpr float ceilings[] { 1.0f, 0.89125094f, 0.70794576f, 0.50118721f };
-        const float ceiling = ceilings[preset] * 0.99999f;
+        return processCeiling(left, right, samples, ceilings[preset]);
+    }
+
+    // Strict 4x oversampled true-peak ceiling limiter for arbitrary linear ceiling (e.g. -1.0 / -1.2 dBTP).
+    bool processCeiling(float* left, float* right, int samples, float ceilingLinear) noexcept
+    {
+        if (left == nullptr || right == nullptr || samples <= 0
+            || !std::isfinite(ceilingLinear) || ceilingLinear <= 0.0f)
+            return false;
+        const float ceiling = ceilingLinear * 0.99999f;
         bool invalid = false;
         for (int i = 0; i < samples; ++i)
         {
@@ -66,6 +76,39 @@ public:
             right[i] = rightHistory[position] * gains[position];
         }
         return invalid;
+    }
+
+    // Offline helper: applies processCeiling in-place with exact 11-sample lookahead latency compensation.
+    static void processBufferLatencyCompensated(float* left, float* right, int numSamples, float ceilingLinear) noexcept
+    {
+        if (left == nullptr || right == nullptr || numSamples <= 0
+            || !std::isfinite(ceilingLinear) || ceilingLinear <= 0.0f)
+            return;
+        TruePeakLimiter limiter;
+        limiter.reset();
+        constexpr int lat = latencySamples;
+        std::array<float, lat> tailL {};
+        std::array<float, lat> tailR {};
+        limiter.processCeiling(left, right, numSamples, ceilingLinear);
+        limiter.processCeiling(tailL.data(), tailR.data(), lat, ceilingLinear);
+        if (numSamples > lat)
+        {
+            std::memmove(left, left + lat, static_cast<size_t>(numSamples - lat) * sizeof(float));
+            std::memmove(right, right + lat, static_cast<size_t>(numSamples - lat) * sizeof(float));
+            for (int i = 0; i < lat; ++i)
+            {
+                left[numSamples - lat + i] = tailL[static_cast<size_t>(i)];
+                right[numSamples - lat + i] = tailR[static_cast<size_t>(i)];
+            }
+        }
+        else
+        {
+            for (int i = 0; i < numSamples; ++i)
+            {
+                left[i] = tailL[static_cast<size_t>(lat - numSamples + i)];
+                right[i] = tailR[static_cast<size_t>(lat - numSamples + i)];
+            }
+        }
     }
 
 private:

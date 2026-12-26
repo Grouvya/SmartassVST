@@ -1,8 +1,7 @@
-Smartass VST requires the Microsoft Visual C++ Redistributable for x64.
-The installer does not include it. If it is not already installed, or is
-older than the build tools used for this release, install the latest
-supported version from Microsoft before running the plugin or standalone app:
+Smartass VST (64-bit Windows)
+=============================
 
-https://aka.ms/vc14/vc_redist.x64.exe
-
-The redistributable has its own installer and license terms.
+- Supported OS: Windows 10 / Windows 11 (64-bit x64).
+- Self-contained: The Microsoft Visual C++ runtime is statically linked; no separate redistributable download is required.
+- Before installing or upgrading, close any open DAW (Ableton Live, FL Studio, Reaper, Cubase, Bitwig, Studio One) so the VST3 bundle can be updated cleanly.
+- After installation, rescan VST3 plug-ins in your DAW if Smartass VST does not appear automatically.

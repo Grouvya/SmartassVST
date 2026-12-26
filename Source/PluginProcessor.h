@@ -3,13 +3,19 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "AI/AudioFeatures.h"
 #include "AI/CodecAudition.h"
+#include "AI/PersonalMixTaste.h"
 #include "AI/DirectiveTargetLimits.h"
 #include "AI/DemoTrialManager.h"
 #include "AI/InstrumentClassifier.h"
 #include "AI/LoopAnalysisGate.h"
 #include "AI/MixBusIPC.h"
+#include "AI/MixSnapshotBank.h"
 #include "AI/MultiTrackPanSolver.h"
+#include "AI/MusicalKeyConsensus.h"
+#include "AI/NaturalLanguageMixParser.h"
 #include "AI/OfflineBatchStemRenderer.h"
+#include "AI/OnnxMixRegressor.h"
+#include "AI/OnnxRoleClassifier.h"
 #include "AI/ReferenceAnalyzer.h"
 #include "DSP/AutoPanProcessor.h"
 #include "DSP/BypassDelay.h"
@@ -87,6 +93,18 @@ public:
         bool mixHeadroomEnabled = true;
         aiautopan::SolverOutput::StudioScorecard scorecard {};
         juce::String liveActivityLine;
+        juce::String keyTempoSummary;
+        bool keyTempoPinned = false;
+        float keyConfidence01 = 0.0f;
+        std::array<float, 4> pairwiseScCenterHz {};
+        std::array<float, 4> pairwiseScQ {};
+        std::array<float, 4> pairwiseScGrDb {};
+        float grooveScReleaseMs = 90.0f;
+        float grooveVerbPreDelayMs = 18.0f;
+        float arrangementDensity01 = 0.0f;
+        int arrangementActiveMidCount = 0;
+        float arrangementWidthScale = 1.0f;
+        float arrangementHpfLiftHz = 0.0f;
         juce::String clippingTrackName;
         juce::String lowEndStatus;       // v23.0: KICK BURIED / CLUB-LOCKED LOW END / SUB TOO THIN
         int problemSpotCount = 0;        // v24.0: number of bar-stamped issues logged
@@ -245,6 +263,48 @@ public:
     AIAutoPanAudioProcessor();
     ~AIAutoPanAudioProcessor() override;
 
+    aiautopan::MixCorrectionPlan getLiveMasterRefinePlan() const;
+    bool applyLiveMasterRefinePlan(const aiautopan::MixCorrectionPlan& plan);
+    aiautopan::ParsedMixDirective applyNaturalLanguageMixPrompt(const juce::String& prompt);
+    bool canUndoLastNaturalLanguagePrompt() const noexcept;
+    bool undoLastNaturalLanguagePrompt();
+    std::vector<juce::String> getRecentNaturalLanguagePrompts() const;
+    void setKeyTempoOverride(bool pinned, float bpm, int keyRoot);
+    bool isKeyTempoPinned() const noexcept { return keyTempoPinned.load(std::memory_order_relaxed); }
+    float getPinnedBpm() const noexcept { return pinnedBpm.load(std::memory_order_relaxed); }
+    int getPinnedKeyRoot() const noexcept { return pinnedKeyRoot.load(std::memory_order_relaxed); }
+    struct BatchExportPrefs
+    {
+        juce::String lastOutputDir;
+        int formatId = 1;
+        bool exportStems = false;
+        bool exportVariants = false;
+        bool tailPadding = false;
+        bool codecPreview = false;
+        bool exportJson = false;
+    };
+    void setBatchExportPrefs(const BatchExportPrefs& prefs);
+    BatchExportPrefs getBatchExportPrefs() const;
+    void setCustomNeuralStemModelPath(const juce::String& path);
+    juce::String getCustomNeuralStemModelPath() const;
+    bool setCustomOnnxModels(const juce::String& roleClassifierPath, const juce::String& mixRegressorPath);
+    juce::String getCustomRoleClassifierModelPath() const;
+    juce::String getCustomMixRegressorModelPath() const;
+    int applyMaskingTemplatePreset(aiautopan::MaskingTemplatePreset preset);
+    bool morphReferenceBankAB(float blendB01);
+    bool saveMixSnapshotSlot(int slotIdx);
+    bool recallMixSnapshotSlot(int slotIdx);
+    bool getMixSnapshotSlotPopulated(int slotIdx) const noexcept;
+    int getActiveMixSnapshotSlot() const noexcept { return mixSnapshotBank.getActiveSlot(); }
+    juce::String getMixSnapshotSlotLabel(int slotIdx) const;
+    bool renameMixSnapshotSlot(int slotIdx, const juce::String& newLabel);
+    juce::String getMixSnapshotDiffSummary(int slotIdx) const;
+    bool toggleSurgicalBandExclusion(int bandIdx);
+    void clearSurgicalBandExclusions();
+    void protectVocalPresenceBands24();
+    std::array<bool, aiautopan::kNumBands24> getSurgicalBandExclusions() const noexcept;
+    aiautopan::SectionProblemSpotRefinement applyProblemSpotSectionRefinement(aiautopan::MixSection section);
+
     void prepareToPlay(double sampleRate, int samplesPerBlock) override;
     void releaseResources() override;
 
@@ -287,6 +347,7 @@ public:
                                                bool* changesDetected = nullptr);
     static juce::String formatMixSafetyCues(const std::vector<aiautopan::MixTrackSnapshot>& tracks);
     juce::String getSessionDiagnostics() const;
+    juce::String getPeerVersionMismatchWarning() const;
     static uint32_t analysisSyncInterval(int linkedCount, bool economy) noexcept
     {
         const uint32_t standard = linkedCount >= 60 ? 3u : (linkedCount > 24 ? 2u : 1u);
@@ -360,6 +421,9 @@ public:
     bool beginPendingMasterPreview();
     void stopPendingMasterPreview() noexcept;
     bool isPendingMasterPreviewActive() const noexcept;
+    bool beginFullProposalAudition();
+    void stopFullProposalAudition();
+    bool isFullProposalAuditionActive() const noexcept { return fullProposalAuditionActive.load(std::memory_order_acquire); }
     juce::String getPendingWholeSongReviewText(bool includeAllTracks = false) const;
     juce::String getLastMixDeliveryReport() const;
     uint32_t getLastMixDeliveryEpoch() const;
@@ -374,6 +438,9 @@ public:
     bool setPendingWholeSongProposalProfile(uint64_t reviewRevision, int profile);
     bool setPendingWholeSongTrackProposalProfile(uint64_t reviewRevision, uint64_t targetInstanceId, int profile);
     bool setPendingWholeSongTrackProposalStrength(uint64_t reviewRevision, uint64_t targetInstanceId, int strengthPct);
+    std::vector<aiautopan::TrackMaskingRule> getTrackMaskingRules() const;
+    bool setTrackMaskingRule(const aiautopan::TrackMaskingRule& rule);
+    bool removeTrackMaskingRule(size_t index);
     bool canExtendPlayedAnalysis() const noexcept { return rawAnalysisAvailable && !masterListeningActive; }
     bool beginExtendPlayedAnalysis();
     void applyPendingWholeSongMix();
@@ -467,6 +534,8 @@ public:
     void resetLearnedRoleCorrections();
     size_t getLearnedRoleCorrectionCount() const;
     std::shared_ptr<const aiautopan::RoleCorrectionStore> snapshotLearnedRoleCorrections() const;
+    void resetPersonalMixTaste();
+    bool hasPersonalMixTaste() const;
     // v45.0: Standalone Transport Player + Real-Time Processed WAV Recorder
     bool isStandaloneAppWrapper() const noexcept { return wrapperType == wrapperType_Standalone; }
     bool loadStandaloneAudioFile(const juce::File& file, bool* truncated = nullptr);
@@ -522,10 +591,20 @@ private:
     void updateOutputLatency(int limiterPreset);
 
     aiautopan::InstrumentClassifier classifier;
+    aiautopan::OnnxRoleClassifier onnxRoleClassifier;
+    aiautopan::OnnxMixRegressor onnxMixRegressor;
     mutable std::mutex roleCorrectionMutex;
     aiautopan::RoleCorrectionStore roleCorrections;
     std::array<float, aiautopan::RoleCorrectionStore::kFeatureDim> lastRoleFeatures {};
     bool hasLastRoleFeatures = false;
+    std::array<uint8_t, 64> temporalLowActiveHistory {};
+    std::array<float, 64> temporalPulseHistory {};
+    size_t temporalRoleHistoryIndex = 0;
+    size_t temporalRoleHistoryFrames = 0;
+    std::array<aiautopan::TemporalSectionFrame, 8> temporalSectionHistory {};
+    size_t temporalSectionHistoryIndex = 0;
+    size_t temporalSectionHistoryCount = 0;
+    aiautopan::MixSection lastTemporalSection = aiautopan::MixSection::Idle;
     static juce::File getLearnedRoleCorrectionFile();
     void loadLearnedRoleCorrections();
     void saveLearnedRoleCorrections() const;
@@ -632,6 +711,8 @@ private:
                                        const std::array<uint64_t, kProposalFeedbackCellCount>& rejected);
     void appendSolvedMixStateToTree(juce::ValueTree& state) const;
     void restoreSolvedMixStateFromTree(const juce::ValueTree& tree);
+    // Project-level preferences for future solves; restored only on project load, never by undo, A/B, slots or presets.
+    void restoreMixPreferenceStoresFromTree(const juce::ValueTree& tree);
     void autoSaveLastMixToDisk(const std::vector<aiautopan::SharedTrackDirective>& directives);
 
     // Lock-free atomics bridged between timer thread and audio thread
@@ -653,6 +734,9 @@ private:
     std::atomic<bool>  atomicMidOnlyUnmask { false };
     std::atomic<float> atomicDeEss { 0.0f };
     std::atomic<float> atomicDeEssFreqHz { 6500.0f };
+    std::array<std::atomic<float>, aiautopan::AutoPanProcessor::kMaxPairwiseScRules> atomicPairwiseScCenterHz { 1000.0f, 1000.0f, 1000.0f, 1000.0f };
+    std::array<std::atomic<float>, aiautopan::AutoPanProcessor::kMaxPairwiseScRules> atomicPairwiseScQ { 1.2f, 1.2f, 1.2f, 1.2f };
+    std::array<std::atomic<float>, aiautopan::AutoPanProcessor::kMaxPairwiseScRules> atomicPairwiseScGrDb { 0.0f, 0.0f, 0.0f, 0.0f };
     std::atomic<int> atomicDetectedSection { 0 };
     std::atomic<float> atomicOtt { 0.0f };
     std::atomic<float> atomicHallVerbMix { 0.0f };
@@ -687,6 +771,7 @@ private:
     std::array<std::atomic<float>, aiautopan::kNumBands24> atomicUnmask24Db {};
     std::array<std::atomic<float>, aiautopan::kNumBands24> atomicAppliedUnmask24Db {};
     std::array<std::atomic<float>, aiautopan::kNumBands24> atomicMasking24Db {};
+    std::array<std::atomic<float>, aiautopan::kNumBands24> atomicPairwiseSidechain24 {};
     std::atomic<bool> atomicSeparatedMasking24 { false };
     std::array<std::atomic<float>, 6> atomicAiEq6Db {};
     std::array<std::atomic<float>, 6> atomicUserEq6OffsetDb {};
@@ -712,6 +797,12 @@ private:
     std::atomic<float> atomicNoteClashHz { 0.0f };
     std::atomic<float> atomicNoteClashNotchDb { 0.0f };
     std::atomic<int>   atomicNoteClashSemis { 0 };
+    std::atomic<float> atomicHumDetectHz { 0.0f };
+    std::atomic<float> atomicHumNotchDb { 0.0f };
+    std::atomic<float> atomicRoomModeHz { 0.0f };
+    std::atomic<float> atomicRoomModeDipDb { 0.0f };
+    std::atomic<float> atomicTransientBrightDb { 0.0f };
+    std::atomic<float> atomicTonalBodyTiltDb { 0.0f };
     std::atomic<float> atomicSpotlightDb { 0.0f };
     std::atomic<float> atomicProximityDeBoom { 0.0f };
     std::atomic<float> atomicVocalFundHz { 0.0f };
@@ -800,6 +891,9 @@ private:
     uint32_t pendingProposalHistoryReceiptEpoch = 0;
     aiautopan::ProposalHistoryReceipt pendingProposalHistoryReceipt = aiautopan::ProposalHistoryReceipt::Pending;
     std::atomic<uint32_t> lastProposalHistoryReportEpoch { 0 };
+    std::atomic<bool> fullProposalAuditionActive { false };
+    mutable std::mutex personalMixTasteMutex;
+    aiautopan::PersonalMixTasteStore personalMixTaste;
     std::vector<TrackSongAccumulator> songTrackAccums;
     std::vector<std::pair<uint64_t, std::string>> observedAnalysisTracks;
     std::vector<int> songCoOccFrames; // v50.0: kMaxMixTracks x kMaxMixTracks concurrent frame matrix
@@ -876,6 +970,22 @@ private:
     std::vector<std::array<float, aiautopan::kNumBands24>> cachedSongConcurrentBandOverlap;
     std::vector<aiautopan::SolverSettings::SectionSongStats> cachedSongSectionStats;
     std::vector<std::string> cachedUnobservedTrackNames;
+    mutable std::mutex trackMaskingRulesMutex;
+    std::vector<aiautopan::TrackMaskingRule> trackMaskingRules;
+    struct DurableTrackProposalEdit
+    {
+        uint64_t targetInstanceId = 0;
+        std::string trackName;
+        int profile = -1;
+        int strengthPct = -1;
+        int included = -1;
+        std::array<bool, 3> hasSectionSettings {};
+        std::array<PendingSectionSettings, 3> sectionSettings {};
+        bool hasSectionTransition = false;
+        float sectionTransitionMs = -1.0f;
+    };
+    mutable std::mutex durableTrackProposalEditsMutex;
+    std::vector<DurableTrackProposalEdit> durableTrackProposalEdits;
     bool pendingWholeSongReviewAvailable = false;
     int pendingWholeSongMixIntent = 0;
     int pendingWholeSongProposalProfile = 1;
@@ -892,6 +1002,10 @@ private:
     std::vector<std::string> pendingUnobservedTrackNames;
     bool preparePendingTrackProfile(aiautopan::SharedTrackDirective& option,
                                     const aiautopan::MixTrackSnapshot& track, int profile) const;
+    void updateDurableTrackProposalEdit(const aiautopan::MixTrackSnapshot& track,
+                                        int profile, int strengthPct, int included,
+                                        int section, const PendingSectionSettings* sectionSettings,
+                                        float sectionTransitionMs);
     mutable std::mutex proposalFeedbackMutex;
     std::array<uint64_t, 6> proposalFeedbackAccepted {};
     std::array<uint64_t, 6> proposalFeedbackRejected {};
@@ -927,6 +1041,33 @@ private:
     std::atomic<bool>   atomicHasPpq { false };
     mutable std::mutex spotMutex;
     std::vector<ProblemSpot> problemSpots;
+    aiautopan::NaturalLanguageMixSession nlMixSession;
+    mutable std::mutex nlPromptHistoryMutex;
+    std::vector<juce::String> recentNlPrompts;
+    struct NlPromptUndoState
+    {
+        bool valid = false;
+        int mixIntent = 0;
+        float unmask = 0.0f;
+        float deHarsh = 0.0f;
+        float saturation = 0.0f;
+        float width = 0.0f;
+        float vocalForward = 0.0f;
+        float lowEndWeight = 0.0f;
+        int studioFlavor = 0;
+    };
+    NlPromptUndoState lastNlPromptUndo {};
+    std::atomic<bool> keyTempoPinned { false };
+    std::atomic<float> pinnedBpm { 0.0f };
+    std::atomic<int> pinnedKeyRoot { -1 };
+    mutable std::mutex customOnnxMutex;
+    juce::String customNeuralStemModelPath;
+    juce::String customRoleClassifierModelPath;
+    juce::String customMixRegressorModelPath;
+    BatchExportPrefs batchExportPrefs {};
+    aiautopan::MixSnapshotBank mixSnapshotBank;
+    std::array<bool, aiautopan::kNumBands24> surgicalExcludedBands {};
+    std::atomic<float> atomicRefMorphB01 { 0.0f };
     aiautopan::SolverOutput frozenSolverOut;   // v23.0 Freeze & Lock AI Mix snapshot
     bool frozenSolverValid = false;
     int freezeWarmupTicks = 0;

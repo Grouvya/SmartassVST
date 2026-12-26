@@ -1,8 +1,14 @@
 #pragma once
 
+#include "ArrangementDensitySolver.h"
 #include "AudioFeatures.h"
+#include "DrumTransientGuard.h"
 #include "DynamicMasking.h"
+#include "GrooveTimingSolver.h"
 #include "MixBusIPC.h"
+#include "MusicalKeyConsensus.h"
+#include "OnnxMixRegressor.h"
+#include "PsychoacousticMasking.h"
 #include "SectionAutomation.h"
 #include <algorithm>
 #include <array>
@@ -363,6 +369,7 @@ struct SolverSettings
     bool inputGuardEnabled = true;    // v14.0: AI Input Sweet-Spot Auto-Trim & De-Clipper
     bool noteClashFixEnabled = true;  // v14.1: AI Automatic Note Clash Fixer (Harmonic Notch + Mono Pitch Snap)
     bool mixHeadroomEnabled = true;   // v14.3: Automatic -6.0 dBFS Mixing Headroom Guard
+    bool allowFloatStemHeadroom = false; // Offline 32-bit float batch render headroom for quiet high-crest stems
     bool spotlightRiderEnabled = true;// v15.0: AI Spotlight Fader Rider (Smart Mix Automation)
     bool callResponseEnabled = true;  // v15.0: AI Call-and-Response Stereo Choreography
     float sidechainFrequencyRange = 200.0f; // AI Smart Ducking target frequency [Hz] (Default 200Hz for Kick/Bass conflict)
@@ -406,6 +413,7 @@ struct SolverSettings
     bool busHierarchyAware = true;         // Reduce duplicate child-track crush/sat when feeding an active Group Bus
     bool groupAwareMasking = true;         // Ease masking cuts between layers of the same stem family
     float intraGroupMaskingRelief = 0.25f; // [0..0.5] How much those within-family cuts are reduced
+    std::vector<TrackMaskingRule> trackMaskingRules; // Directed, track-specific priorities with a bounded 24-band cut
     std::vector<float> coOccurrenceMatrix; // Optional N*N [0..1] concurrent playback weights (sorted by instanceId)
     std::vector<std::array<float, kNumBands24>> concurrentBandOverlap; // Conditional mean while each pair is active
     std::vector<SectionSongStats> sectionStats; // v51.0: Optional per-track section telemetry from song listening
@@ -415,6 +423,42 @@ struct SolverSettings
     float sectionLevelToleranceDb = 0.0f;  // [0..6 dB] Section loudness swings inside this window are left alone
     bool mixAnalogConsoleMode = false;     // v51.0: Unified Mix Style (false = Clean Transparent, true = Analog Console)
     double bpm = 128.0;                    // v56.0: Host BPM for rhythmic compressor release & tail sync
+    // Cross-session personal mix taste nudges (bounded +/-1.5 dB / 0.90..1.10x)
+    float tasteVocalBalanceDb = 0.0f;
+    float tasteBassWeightDb = 0.0f;
+    float tasteBrightnessDb = 0.0f;
+    float tasteWidthScale = 1.0f;
+    std::array<RoleTasteNudge, static_cast<size_t>(InstrumentRole::Count)> tasteRoleNudges {};
+    bool hasBreakdownReference = false;
+    std::array<float, kNumBands24> refBreakdownBands24 {};
+    std::array<float, 3> refBand3Plr { 7.5f, 7.5f, 7.5f };
+    bool hasRefStemBalance = false;
+    float refVocalVsInstrDb = 0.0f;
+    float refBassVsDrumsDb = 0.0f;
+    bool hasRefRoomProfile = false;
+    float refReverbDecayMs = 950.0f;
+    float refReverbWetHint = 0.16f;
+    float refSectionLiftDb = 3.0f;
+    const OnnxMixRegressor* mixRegressor = nullptr;
+};
+
+struct PairwiseClash
+{
+    std::string trackA;
+    std::string trackB;
+    uint64_t idA = 0;
+    uint64_t idB = 0;
+    float peakFreqHz = 1000.0f;
+    float severity = 0.0f; // [0..1]
+};
+
+struct MixDoctorFixAction
+{
+    std::string issueLabel;
+    std::string targetTrackName;
+    uint64_t targetInstanceId = 0;
+    int fixKind = 0; // 1=PhaseGuard, 2=DeHarsh, 3=RebalanceLR, 4=NoteClash, 5=MonoBass
+    float fixValue = 0.0f;
 };
 
 struct SolverOutput
@@ -526,7 +570,106 @@ struct SolverOutput
     std::vector<float> allTargetPans;
     std::array<float, 5> stemGroupLevels {}; // Drums, Bass, Synths, Vocals, FX [0..1]
     bool hasActiveParentBus = false;         // v50.0: True when child track feeds an active *Bus group instance
+    // v72.0 Advanced AI Mixing Outputs
+    float humDetectHz = 0.0f;                // 0, 50, or 60 Hz mains hum detected
+    float humNotchDepthDb = 0.0f;            // [-12..0 dB] surgical hum notch depth
+    float roomModeHz = 0.0f;                 // [180..550 Hz] boxy standing-wave room resonance
+    float roomModeDipDb = 0.0f;              // [-6..0 dB] surgical room-mode dip
+    float transientBrightDb = 0.0f;          // [-2.5..+3.5 dB] attack-only brightness/snap
+    float tonalBodyTiltDb = 0.0f;            // [-2.5..+2.5 dB] sustain-only tonal warmth/cleanliness
+    float recommendedReverbDecayScale = 1.0f;// [0.55..1.50] reference/BPM-matched reverb decay scale
+    std::array<float, kNumBands24> sideUnmask24Db {}; // Side-channel spectral unmasking compensation
+    float lrSpectralTrimDb = 0.0f;           // [-1.5..+1.5 dB] automatic L/R balance trim
+    float recommendedPocketDelayMs = 0.0f;   // [0..8.0 ms] micro-timing groove pocket alignment
+    float doublerDropBoost = 0.0f;           // [0..0.20] extra vocal doubler width during Drop/Chorus
+    float doublerConsonantDuck = 0.0f;       // [0..0.75] consonant-triggered doubler ducking
+    // v73.0 Next-Gen AI Mixing Outputs
+    float inKeyHarmonicFocusHz = 0.0f;       // Tuned harmonic exciter / sub-octave root frequency (Hz)
+    float inKeySubHarmonicScale = 1.0f;      // [0.75..1.35] In-key sub/harmonic boost multiplier
+    int virtualBusGroup = 0;                 // 0=None, 1=DrumBus, 2=BassBus, 3=VocalBus, 4=HarmonyBus
+    float virtualBusGlueDb = 0.0f;           // [-1.5..+1.5 dB] Virtual bus tonal cohesion trim
+    float virtualBusCompMix = 0.0f;          // [0..0.35] Virtual bus glue compression blend
+    float hookWidthChoreographyScale = 1.0f; // [0.80..1.20] Verse-narrow / Drop-wide stereo choreography
+    float backingFormantGuardDb = 0.0f;      // [-3.0..0.0 dB] 2.2-3.8 kHz formant carve for backing vocals
+    float backingSpreadPan = 0.0f;           // [-0.85..+0.85] Alternating L/R harmony spread target
+    // v74.0 Advanced AI Outputs
+    float lowIntervalMudDipDb = 0.0f;        // [-3.5..0.0 dB] Polyphonic chord-register mud carve (140-360 Hz)
+    float parallelMakeupTrimDb = 0.0f;       // [-2.0..0.0 dB] Loudness-compensated parallel crush trim
+    // v75.0 Advanced AI Mixing Outputs
+    float throwDelayMix = 0.0f;              // [0..0.42] End-of-phrase delay throw target
+    float bassSubCrossoverHz = 120.0f;       // [90..160 Hz] Split-band sub/growl crossover
+    float upperBassGrowlDrive = 0.0f;        // [0..0.45] Upper-bass harmonic exciter drive
+    float highBandLRSymmetryBias = 0.0f;     // [-0.25..+0.25] >4kHz L/R brightness balance bias
+    // v76.0 Advanced AI Mixing Outputs
+    float subNoteLevelTrimDb = 0.0f;         // [-3.0..+3.0 dB] Pitch-tracked sub-bass note leveling
+    float deBoxAirTiltDb = 0.0f;             // [0.0..+2.5 dB] Coupled 400Hz de-box / 10kHz air see-saw tilt
+    float melodicCallResponseBias = 0.0f;    // [-1.0..+1.0] + soloist forward / - responder tuck wider
+    // v77.0 Advanced AI Mixing Outputs
+    float kick808CollisionHz = 0.0f;         // Detected Kick<->808 fundamental clash Hz
+    float kick808CarveDb = 0.0f;             // [-4.5..0.0 dB] Surgical notch on 808 at Kick thump Hz
+    float kickPunchShiftHz = 0.0f;           // [0 or +15 Hz] Upward Kick punch shift when colliding with 808
+    float fxReturnMonoBelowHz = 300.0f;      // Force wet reverb/delay returns mono below 300 Hz
+    float fxReturnTransientDuckDb = 0.0f;    // [-4.5..0.0 dB] Transient-triggered FX return ducking
+    // v78.0 Advanced AI Mixing Outputs
+    float vocalSibilanceAwareAirScale = 1.0f;// [0.40..1.25] Ducks air exciter during sibilance
+    int bassMonoSlopeDbOct = 24;             // 12, 24, or 48 dB/oct bass-mono crossover slope
+    float preFaderCalibTrimDb = 0.0f;        // [-12..+12 dB] -18 dBFS gain-staging sweet-spot trim
+    float secondaryHarshFreqHz = 0.0f;       // [2000..6683 Hz] Second narrow-Q de-harsh center
+    float secondaryHarshDipDb = 0.0f;        // [-4.0..0.0 dB] Second narrow-Q de-harsh cut
+    // v79.0 Advanced AI Mixing Outputs
+    float drumBusGlueBlend = 0.0f;           // [0..0.45] Transient-preserving drum glue blend
+    int widenerMode = 0;                     // 0=None, 1=MicroPitchDoubler, 2=MidSideAirLift
+    float bassVocalMidCarveDb = 0.0f;        // [-3.0..0.0 dB] 700Hz-2kHz bass harmonic carve for vocal clarity
+    // v80.0 Advanced AI Mixing Outputs
+    float lowEndAttackPunchDb = 0.0f;        // [0..+2.5 dB] <120Hz attack thump preservation
+    float lowEndTailTightenScale = 1.0f;     // [0.60..1.0] <120Hz sustain tail tightening
+    float drumTransientWidthScale = 1.0f;    // [0.75..1.0] Focuses hi-hat/overhead transients
+    float drumTailWidthScale = 1.0f;         // [1.0..1.25] Blooms cymbal/overhead sustain tails
+    float backingDetuneCents = 0.0f;         // [0..12.0] Backing vocal micro-detune (cents)
+    float backingSpreadDelayMs = 0.0f;       // [0..16.0] Backing vocal L/R spread delay (ms)
+    float monoRepairSideTrimDb = 0.0f;       // [-4.5..0.0 dB] Side trim when mono compatibility is at risk
+    // v81.0 Advanced AI Mixing Outputs
+    float consoleCrosstalkDb = 0.0f;         // -42 dB in Analog Console mode
+    float consoleChannelToleranceDb = 0.0f;  // [-0.35..+0.35 dB] per-instance analog dispersion
+    float vocalVerbPreDelayBoostMs = 0.0f;   // [0..+20 ms] syllable-rate reverb pre-delay
+    float vocalVerbHighDampDb = 0.0f;        // [-4.0..0.0 dB] rapid-vocal reverb HF damping
+    float missingFundSubHarmonicDrive = 0.0f;// [0..0.45] <55 Hz missing-fundamental harmonic synth
+    float eqComplexityTotalDb = 0.0f;        // Cumulative EQ excursion across 6-band + 24-band + Pultec
+    float eqBudgetScaleApplied = 1.0f;       // [0.55..1.0] Anti-over-processing scale
+    struct RoleCandidateAlert
+    {
+        std::string trackName;
+        uint64_t instanceId = 0;
+        InstrumentRole detectedRole = InstrumentRole::PluckArp;
+        InstrumentRole altRole = InstrumentRole::LeadSynth;
+        float confidence = 1.0f;
+    };
+    std::vector<RoleCandidateAlert> lowConfidenceRoles;
+    // v82.0 Advanced AI Mixing Outputs
+    float cleanSubSineFreqHz = 0.0f;         // [0 or 35..60 Hz] Phase-locked clean sub-sine reinforcement
+    float cleanSubSineMix = 0.0f;            // [0..0.35] Sub-sine blend for thin kicks/basses
+    float liveMidOnlyVocalDuckDb = 0.0f;     // [-3.5..0.0 dB] Live Mid-only ducking for vocal clarity
+    int resolvedReverbCharacter = 0;         // 0=Plate, 1=Hall, 2=Room, 3=TightSlap
+    // v83.0 Advanced AI Mixing Outputs
+    float hiHatVocalAirYieldDb = 0.0f;       // [-2.5..0.0 dB] >9 kHz cymbal yield for vocal air
+    float wetReverbHpfHz = 450.0f;           // [380..600 Hz] Abbey-Road wet reverb HPF
+    float wetReverbLpfHz = 6500.0f;          // [4800..7500 Hz] Abbey-Road wet reverb LPF
+    float combGuardBandHz = 0.0f;            // Offending comb-filter frequency band (Hz)
+    float combGuardWidthScale = 1.0f;        // [0.45..1.0] Band-selective comb-filter narrowing
+    float loudnessLockedCompMakeupDb = 0.0f; // [0..+6.0 dB] Perceived-loudness locked comp makeup
+    float sectionEnergyArcMatchScale = 1.0f; // [0.7..1.4] Reference Breakdown->Drop lift match scale
+    struct DuplicateStemPair
+    {
+        std::string trackA;
+        std::string trackB;
+        uint64_t idA = 0;
+        uint64_t idB = 0;
+        float similarity01 = 0.0f;
+    };
+    std::vector<DuplicateStemPair> duplicateStems;
+    std::vector<PairwiseClash> pairwiseClashes;
     std::vector<std::string> mixDoctorAlerts;
+    std::vector<MixDoctorFixAction> mixDoctorFixes;
 };
 
 // v71.0: AI Automatic Master Profile (whole-master listen -> EQ + 3-Band MB Compression + Limiter)
@@ -571,6 +714,7 @@ struct AutoMasterProfile
     float limiterCeilingDb = -1.0f; // [-1.5..-0.3 dBTP]
     float limiterReleaseMs = 40.0f; // [22..70 ms]
     float limKneeRatio = 0.84f;     // [0.81..0.91] PLR-adaptive soft-knee threshold ratio
+    float adaptiveClipperDrive = 0.0f; // [0..0.65] Crest-adaptive pre-limiter soft-clipper drive
     int limiterCharIdx = 1;         // 0=Punch, 1=Transparent, 2=Club
 
     // Telemetry from listened master
@@ -586,6 +730,15 @@ struct AutoMasterProfile
     bool subPhaseRisk = false;     // v78.0: Low-band stereo correlation < +0.35
     bool monoLossRisk = false;     // v87.0: Mono-sum level loss > 2.5 dB or low stereo correlation
     int tonalVerdictCode = 0;      // v82.0: 0=BALANCED, 1=SUB-HEAVY, 2=BOX/MUD, 3=DARK, 4=BRIGHT/HARSH
+    float tubeEvenWarmth = 0.0f;   // [0..0.35] v76.0 Triode even-harmonic low-mid warmth
+    float tapeOddRounding = 0.0f;  // [0..0.35] v76.0 Tape odd-harmonic high-transient rounding
+    float limiterLookaheadMs = 2.5f; // [1.5..4.0 ms] v77.0 Genre/transient-adaptive lookahead
+    int bassMonoSlopeDbOct = 24;     // 12, 24, or 48 dB/oct v78.0 Genre-adaptive bass-mono slope
+    float masterSlopeTiltDb = 0.0f;  // [-1.5..+1.5 dB] v79.0 Pink-noise spectral slope auto-tilt
+    float predictedCodecOvershootDb = 0.35f; // [0.25..0.80 dB] v79.0 AAC/Opus overshoot estimate
+    float codecSafeCeilingDb = -1.0f;// [-1.6..-0.8 dBTP] v79.0 Predictive codec-safe ceiling
+    std::array<float, 3> refMatchedBand3Ratios { 1.80f, 1.60f, 1.50f }; // v80.0 Low/Mid/High crest-matched ratios
+    float masterDynamicLowMonoCutDb = 0.0f; // [-12..0 dB] v82.0 <110Hz Side attenuation from low correlation
 };
 
 inline bool isSafeAutoMasterProfile(const AutoMasterProfile& profile) noexcept
@@ -633,7 +786,16 @@ inline bool isSafeAutoMasterProfile(const AutoMasterProfile& profile) noexcept
         && isFiniteWithin(profile.analysisConfidence, 0.0f, 1.0f)
         && isFiniteWithin(profile.referenceMatchAmount, 0.0f, 1.0f)
         && isFiniteWithin(profile.referenceLufs, -80.0f, 0.0f)
-        && profile.tonalVerdictCode >= 0 && profile.tonalVerdictCode <= 4;
+        && profile.tonalVerdictCode >= 0 && profile.tonalVerdictCode <= 4
+        && isFiniteWithin(profile.adaptiveClipperDrive, 0.0f, 0.65f)
+        && isFiniteWithin(profile.tubeEvenWarmth, 0.0f, 0.35f)
+        && isFiniteWithin(profile.tapeOddRounding, 0.0f, 0.35f)
+        && isFiniteWithin(profile.limiterLookaheadMs, 1.5f, 4.0f)
+        && (profile.bassMonoSlopeDbOct == 12 || profile.bassMonoSlopeDbOct == 24 || profile.bassMonoSlopeDbOct == 48)
+        && isFiniteWithin(profile.masterSlopeTiltDb, -1.5f, 1.5f)
+        && isFiniteWithin(profile.predictedCodecOvershootDb, 0.25f, 0.80f)
+        && isFiniteWithin(profile.codecSafeCeilingDb, -1.6f, -0.8f)
+        && isFiniteWithin(profile.masterDynamicLowMonoCutDb, -12.0f, 0.0f);
 }
 
 /**
@@ -869,12 +1031,13 @@ public:
         p.midSideWidth = (corr < 0.25f)
             ? std::clamp(0.90f + (corr + 0.25f) * 0.20f, 0.88f, 0.98f)
             : std::clamp(1.0f + (0.68f - corr) * 0.16f, 0.94f, 1.15f);
-        p.monoLossRisk = (corr < 0.15f);
-        if (p.monoLossRisk)
+        if (settings.hasReferenceTarget && corr >= 0.25f)
         {
-            p.midSideWidth = std::min(p.midSideWidth, 0.88f);
-            p.sideLowCutHz = std::max(p.sideLowCutHz, 140.0f);
+            const float rAmt = std::clamp(settings.refMatchAmount, 0.25f, 1.0f);
+            const float refMsTarget = std::clamp(0.92f + 0.22f * settings.refStereoWidth, 0.90f, 1.16f);
+            p.midSideWidth = std::clamp(p.midSideWidth + (refMsTarget - p.midSideWidth) * 0.45f * rAmt, 0.90f, 1.16f);
         }
+        p.monoLossRisk = (corr < 0.15f);
         const float lowCorr = std::clamp(masterSummary.band3Corr[0], -1.0f, 1.0f);
         p.subPhaseRisk = (lowCorr < 0.35f);
         p.bassMonoHz = std::clamp(115.0f + (0.75f - lowCorr) * 40.0f, 80.0f, 145.0f);
@@ -884,6 +1047,11 @@ public:
         p.sideLowCutHz = (lowCorr > 0.85f) ? 0.0f : std::clamp(110.0f + (0.75f - lowCorr) * 45.0f, 95.0f, 145.0f);
         if (p.sideLowCutHz > 40.0f)
             p.sideLowCutHz = std::max(p.sideLowCutHz, p.bassMonoHz);
+        if (p.monoLossRisk)
+        {
+            p.midSideWidth = std::min(p.midSideWidth, 0.88f);
+            p.sideLowCutHz = std::max(p.sideLowCutHz, 140.0f);
+        }
 
         // 2. 3-Band Multiband Compression (<120 Hz, 120-4k Hz, >4k Hz) with Reference PLR matching
         float densityFactor = std::clamp((12.0f - p.analyzedPlr) / 6.0f, 0.0f, 1.0f);
@@ -916,7 +1084,25 @@ public:
 
         const float maxSafeDrive = std::clamp((p.analyzedPlr - 4.5f) * 1.05f, 0.5f, 6.0f);
         const float lufsGap = (p.analyzedLufs > -55.0f) ? (targetLufs - p.analyzedLufs) : 0.0f;
-        p.limiterDriveDb   = std::clamp(lufsGap * 0.78f, -3.0f, maxSafeDrive);
+        float refPunchNudge = 0.0f;
+        if (settings.hasReferenceTarget && settings.refPlr >= 3.5f && settings.refPlr <= 16.0f)
+        {
+            // Gently steer dynamics punch toward loaded reference PLR without over-squashing
+            const float plrDiff = p.analyzedPlr - settings.refPlr;
+            refPunchNudge = std::clamp(plrDiff * 0.18f, -0.9f, 0.9f);
+            p.mbMidRatio = std::clamp(p.mbMidRatio + std::clamp(plrDiff * 0.04f, -0.18f, 0.22f), 1.15f, 3.2f);
+            const float lowPlrDelta = settings.refBand3Plr[0] - 7.5f;
+            const float hiPlrDelta = settings.refBand3Plr[2] - 7.5f;
+            p.mbLowRatio = std::clamp(p.mbLowRatio - std::clamp(lowPlrDelta * 0.05f, -0.25f, 0.25f), 1.15f, 3.0f);
+            p.mbHighRatio = std::clamp(p.mbHighRatio - std::clamp(hiPlrDelta * 0.04f, -0.20f, 0.20f), 1.10f, 2.5f);
+        }
+        p.limiterDriveDb   = std::clamp(lufsGap * 0.78f + refPunchNudge, -3.0f, maxSafeDrive);
+        if (settings.loudnessTarget == LoudnessTarget::VinylMaster)
+        {
+            // Vinyl cutting safety: protect sibilance and tighten low-end mono
+            p.harshBiteDb = std::min(p.harshBiteDb, -0.6f);
+            p.bassMonoHz = std::max(p.bassMonoHz, 120.0f);
+        }
         if (settings.loudnessTarget == LoudnessTarget::Streaming && (p.airShelfDb > 1.5f || p.limiterDriveDb > 3.0f))
             baseCeilDb = -1.2f; // v82.0: Codec-safe AAC/MP3/Opus streaming ceiling
         p.limiterCeilingDb = baseCeilDb;
@@ -944,6 +1130,39 @@ public:
         p.limKneeRatio = (settings.loudnessTarget == LoudnessTarget::ClubPA)
             ? std::clamp(0.81f + (p.analyzedPlr - 7.0f) * 0.008f, 0.81f, 0.87f)
             : std::clamp(0.84f + (p.analyzedPlr - 8.0f) * 0.010f, 0.83f, 0.91f);
+
+        // v72.0 AI Adaptive Clipper + Lookahead Limiter Optimizer
+        // Shaves spiky transient crests transparently before the True-Peak limiter on Punch/Club mixes
+        {
+            const float crestExcess = std::clamp((p.analyzedPlr - 7.5f) / 6.5f, 0.0f, 1.0f);
+            const float driveDemand = std::clamp(p.limiterDriveDb / 5.0f, 0.0f, 1.0f);
+            const float charScale = (settings.masterCharacter == 1) ? 0.15f
+                                  : (p.limiterCharIdx == 2) ? 0.95f : 0.70f;
+            p.adaptiveClipperDrive = std::clamp((0.12f + 0.38f * crestExcess + 0.25f * driveDemand) * charScale, 0.0f, 0.65f);
+            // v76.0 Multi-Stage Master Saturation Profiler (Tube Even Warmth vs Tape Odd Rounding)
+            p.tubeEvenWarmth = std::clamp((0.28f - subE) * 1.1f * (settings.masterCharacter == 1 ? 0.3f : 0.85f), 0.0f, 0.35f);
+            p.tapeOddRounding = std::clamp((airE - 0.10f) * 1.3f + crestExcess * 0.12f, 0.0f, 0.35f);
+            const bool isPunchyGenre = (settings.genre == GenreProfile::TechnoHouse
+                                        || settings.genre == GenreProfile::DnBDubstepTrap
+                                        || settings.genre == GenreProfile::HipHop808Drill);
+            p.limiterLookaheadMs = std::clamp((isPunchyGenre ? 1.8f : 3.2f) - (tr - 0.35f) * 1.2f, 1.5f, 4.0f);
+            if (settings.genre == GenreProfile::RockIndieLive || settings.genre == GenreProfile::CinematicOrchestral)
+                p.bassMonoSlopeDbOct = 12;
+            else if (isPunchyGenre && p.subPhaseRisk)
+                p.bassMonoSlopeDbOct = 48;
+            else
+                p.bassMonoSlopeDbOct = 24;
+
+            // v79.0 Master Spectral Slope Auto-Tilt & Codec-Overshoot Predictive Ceiling
+            const float targetTilt = isPunchyGenre ? 0.14f : 0.12f;
+            p.masterSlopeTiltDb = std::clamp((targetTilt - (airE - subE * 0.45f)) * 4.5f, -1.5f, 1.5f);
+            p.predictedCodecOvershootDb = std::clamp(0.28f + airE * 1.4f + crestExcess * 0.25f, 0.25f, 0.80f);
+            p.codecSafeCeilingDb = std::clamp(p.limiterCeilingDb - std::max(0.0f, p.predictedCodecOvershootDb - 0.30f), -1.6f, -0.8f);
+            p.refMatchedBand3Ratios = { p.mbLowRatio, p.mbMidRatio, p.mbHighRatio };
+            p.masterDynamicLowMonoCutDb = (lowCorr < 0.85f)
+                ? -std::clamp((0.85f - lowCorr) * 10.0f, 0.5f, 12.0f)
+                : 0.0f;
+        }
 
         switch (std::clamp(settings.masterCharacter, 0, 2))
         {
@@ -1086,12 +1305,89 @@ public:
         }
     }
 
+    static AudioFeatures snapshotToAudioFeatures(const MixTrackSnapshot& t) noexcept
+    {
+        AudioFeatures tf {};
+        tf.isActive = t.isActive;
+        tf.bandEnergies = t.bandEnergies;
+        tf.centroidNorm = t.centroidNorm;
+        tf.flatness = t.flatness;
+        tf.transientRatio = t.transientRatio;
+        tf.stereoCorrelation = t.stereoCorrelation;
+        tf.band3Corr = t.band3Corr;
+        tf.dynamicRangePlr = t.dynamicRangePlr;
+        tf.spectralTiltDb = t.spectralTiltDb;
+        tf.fundamentalHz = t.fundamentalHz;
+        tf.resonanceSeverity = t.resonanceSeverity;
+        return tf;
+    }
+
+    static AudioFeatures buildMixContextFeatures(const std::vector<MixTrackSnapshot>& tracks) noexcept
+    {
+        AudioFeatures mixCtx {};
+        mixCtx.isActive = true;
+        mixCtx.bandEnergies.fill(0.0f);
+        mixCtx.centroidNorm = 0.0f;
+        mixCtx.flatness = 0.0f;
+        mixCtx.transientRatio = 0.0f;
+        mixCtx.stereoCorrelation = 0.0f;
+        mixCtx.dynamicRangePlr = 0.0f;
+        mixCtx.spectralTiltDb = 0.0f;
+        int ctxN = 0;
+        for (const auto& t : tracks)
+        {
+            if (!t.isActive || t.role == InstrumentRole::MasterBus)
+                continue;
+            for (size_t b = 0; b < static_cast<size_t>(kNumFreqBands); ++b)
+                mixCtx.bandEnergies[b] += t.bandEnergies[b];
+            mixCtx.centroidNorm += t.centroidNorm;
+            mixCtx.flatness += t.flatness;
+            mixCtx.transientRatio += t.transientRatio;
+            mixCtx.stereoCorrelation += t.stereoCorrelation;
+            mixCtx.dynamicRangePlr += t.dynamicRangePlr;
+            mixCtx.spectralTiltDb += t.spectralTiltDb;
+            ++ctxN;
+        }
+        if (ctxN > 0)
+        {
+            const float inv = 1.0f / static_cast<float>(ctxN);
+            for (auto& e : mixCtx.bandEnergies) e *= inv;
+            mixCtx.centroidNorm *= inv;
+            mixCtx.flatness *= inv;
+            mixCtx.transientRatio *= inv;
+            mixCtx.stereoCorrelation *= inv;
+            mixCtx.dynamicRangePlr *= inv;
+            mixCtx.spectralTiltDb *= inv;
+        }
+        return mixCtx;
+    }
+
     static int effectiveTrackPriority(const MixTrackSnapshot& t) noexcept
     {
         int pri = getRoleProfile(t.role).priority;
         if (t.userPriority == 1)      pri += 4; // Hero (Top Priority)
         else if (t.userPriority == 3) pri -= 3; // Support / Background
         return pri;
+    }
+
+    /** Caps panning on already-wide stereo chord/pad/FX beds so hard panning doesn't collapse one side or skew L/R energy. */
+    static float effectiveMaxPanForTrack(const MixTrackSnapshot& t, float spread, float spreadBias = 1.0f) noexcept
+    {
+        float maxP = std::clamp(getRoleProfile(t.role).maxPan * spread * spreadBias, 0.0f, 1.0f);
+        const bool isStereoBed = (t.role == InstrumentRole::SupersawChords
+                                  || t.role == InstrumentRole::PadFXRiser
+                                  || t.role == InstrumentRole::StringsBrass
+                                  || t.role == InstrumentRole::ChoirEnsemble
+                                  || t.role == InstrumentRole::FXBus
+                                  || t.role == InstrumentRole::SynthBus);
+        if (isStereoBed && t.stereoCorrelation < 0.78f)
+        {
+            const float stereoCap = std::clamp(0.18f + 0.45f * std::max(0.0f, t.stereoCorrelation), 0.18f, 0.55f);
+            maxP = std::min(maxP, stereoCap);
+        }
+        if (t.role == InstrumentRole::SnareClap)
+            maxP = std::min(maxP, 0.16f);
+        return maxP;
     }
 
     static float computeSpectralOverlap(const std::array<float, kNumFreqBands>& a,
@@ -1242,7 +1538,15 @@ public:
                 continue;
             }
 
-            maxPan[i] = std::clamp(profile.maxPan * settings.spread * genreCfg.spreadBias, 0.0f, 1.0f);
+            maxPan[i] = effectiveMaxPanForTrack(tracks[i], settings.spread, genreCfg.spreadBias);
+            if (tracks[i].role == InstrumentRole::SnareClap)
+            {
+                int snareCount = 0;
+                for (const auto& tr : tracks)
+                    if (tr.role == InstrumentRole::SnareClap && tr.isActive)
+                        ++snareCount;
+                maxPan[i] = std::min(maxPan[i], (snareCount <= 1) ? 0.08f : 0.22f);
+            }
             anchor[i] = profile.centerAnchor * (0.25f + 1.25f * settings.centerAnchor) * genreCfg.centerLockBias;
 
             const float rmsW = std::clamp(std::sqrt(std::max(tracks[i].rmsLinear, 0.005f)) * 2.2f, 0.25f, 1.4f);
@@ -1644,16 +1948,53 @@ public:
 
         if (unmaskScale > 0.01f && self.role != InstrumentRole::MasterBus)
         {
+            const auto ruleBindsPair = [&tracks, n](const TrackMaskingRule& rule, size_t priority, size_t yielding) {
+                if (rule.priorityTrackId == tracks[priority].instanceId
+                    && rule.yieldingTrackId == tracks[yielding].instanceId)
+                    return true;
+                size_t priorityNameMatches = 0;
+                size_t yieldingNameMatches = 0;
+                size_t priorityIndex = n;
+                size_t yieldingIndex = n;
+                for (size_t candidate = 0; candidate < n; ++candidate)
+                {
+                    if (tracks[candidate].trackName == rule.priorityTrackName)
+                    {
+                        ++priorityNameMatches;
+                        priorityIndex = candidate;
+                    }
+                    if (tracks[candidate].trackName == rule.yieldingTrackName)
+                    {
+                        ++yieldingNameMatches;
+                        yieldingIndex = candidate;
+                    }
+                }
+                return priorityNameMatches == 1 && yieldingNameMatches == 1
+                    && priorityIndex == priority && yieldingIndex == yielding;
+            };
             for (size_t j = 0; j < n; ++j)
             {
                 if (j == selfIdx || !tracks[j].isActive || tracks[j].role == InstrumentRole::MasterBus)
                     continue;
 
+                const TrackMaskingRule* pairRule = nullptr;
+                bool selfKeptClear = false;
+                for (const auto& rule : settings.trackMaskingRules)
+                {
+                    if (!isValidTrackMaskingRule(rule))
+                        continue;
+                    if (pairRule == nullptr && ruleBindsPair(rule, j, selfIdx))
+                        pairRule = &rule;
+                    else if (ruleBindsPair(rule, selfIdx, j))
+                        selfKeptClear = true;
+                }
+
                 const int selfPri = effectiveTrackPriority(self);
                 const int otherPri = effectiveTrackPriority(tracks[j]);
                 const bool otherWins = (otherPri > selfPri) ||
                                        (otherPri == selfPri && tracks[j].instanceId < self.instanceId && selfPri <= 6);
-                if (!otherWins)
+                // A user rule naming this track as the one to keep clear overrides the default priority order.
+                if ((!otherWins || selfKeptClear) && pairRule == nullptr)
                     continue;
                 const float cOcc = getCoOcc(selfIdx, j);
                 if (cOcc < 0.08f)
@@ -1667,18 +2008,28 @@ public:
                 const float priWeight = std::clamp(0.45f + 0.12f * static_cast<float>(otherPri - selfPri), 0.35f, 1.2f);
                 const float maxCutDb = settings.naturalUnmaskEnabled ? -3.2f : -6.0f;
                 const float cutSlope = settings.naturalUnmaskEnabled ? -3.8f : -5.5f;
+                static constexpr std::array<float, kNumFreqBands> kMixBandCenterHz = {
+                    40.0f, 126.0f, 316.0f, 775.0f, 1732.0f, 4243.0f, 10954.0f, 15492.0f
+                };
 
                 for (int b = 0; b < kNumFreqBands; ++b)
                 {
+                    if (pairRule != nullptr
+                        && (kMixBandCenterHz[static_cast<size_t>(b)] < pairRule->minFrequencyHz
+                            || kMixBandCenterHz[static_cast<size_t>(b)] > pairRule->maxFrequencyHz))
+                        continue;
                     const float selfE = self.bandEnergies[static_cast<size_t>(b)];
                     const float otherE = tracks[j].bandEnergies[static_cast<size_t>(b)];
                     const float clash = std::sqrt(std::max(0.0f, selfE * otherE));
                     if (clash > 0.08f)
                     {
                         const float dipDb = cutSlope * unmaskScale * priWeight * spatialProx * (clash - 0.06f);
+                        const float pairCutLimitDb = pairRule != nullptr
+                            ? std::clamp(pairRule->maxCutDb, 0.5f, 6.0f)
+                            : -maxCutDb;
                         out.unmaskBandGainsDb[static_cast<size_t>(b)] = std::min(
                             out.unmaskBandGainsDb[static_cast<size_t>(b)],
-                            std::clamp(dipDb, maxCutDb, 0.0f));
+                            std::clamp(dipDb, -pairCutLimitDb, 0.0f));
                     }
                 }
 
@@ -1698,23 +2049,78 @@ public:
                             0.0f, self.bands24[band] * tracks[j].bands24[band]));
                     }
                 }
+                const auto songKey = estimateSongKeyConsensus(tracks);
+                const auto upwardSpread24 = applyUpwardMaskingSpread(pairOverlap24);
                 for (int b24 = 0; b24 < kNumBands24; ++b24)
                 {
-                    const float clash24 = spreadMaskingOverlap(pairOverlap24, static_cast<size_t>(b24));
+                    const float centerHz = kBand24CenterHz[static_cast<size_t>(b24)];
+                    if (pairRule != nullptr
+                        && (centerHz < pairRule->minFrequencyHz || centerHz > pairRule->maxFrequencyHz))
+                        continue;
+
+                    const float baseClash = spreadMaskingOverlap(pairOverlap24, static_cast<size_t>(b24));
+                    const float clash24 = std::max(baseClash, upwardSpread24[static_cast<size_t>(b24)] * 0.72f);
                     if (clash24 > 0.035f)
                     {
                         float dip24 = -10.5f * unmaskScale * priWeight * spatialProx * (clash24 - 0.025f);
                         if (self.fundamentalHz >= 32.0f)
                         {
-                            const float fc = kBand24CenterHz[static_cast<size_t>(b24)];
-                            if (std::abs(fc - self.fundamentalHz) < self.fundamentalHz * 0.16f)
+                            if (std::abs(centerHz - self.fundamentalHz) < self.fundamentalHz * 0.16f)
                                 dip24 = std::max(dip24, -1.0f);
                         }
+                        if (pairRule == nullptr && songKey.valid && isHarmonicProtectedHz(centerHz, songKey))
+                            dip24 *= 0.78f;
+                        const float pairCutLimitDb = pairRule != nullptr
+                            ? std::clamp(pairRule->maxCutDb, 0.5f, 6.0f)
+                            : -surgMaxCutDb;
                         out.unmask24Db[static_cast<size_t>(b24)] = std::min(
                             out.unmask24Db[static_cast<size_t>(b24)],
-                            std::clamp(dip24, surgMaxCutDb, 0.0f));
+                            std::clamp(dip24, -pairCutLimitDb, 0.0f));
                     }
                 }
+
+                // Multi-Harmonic Key-Locked Dynamic EQ: carve 2*f0 and 3*f0 overtones of higher-priority melodic/vocal tracks
+                if (pairRule == nullptr && tracks[j].fundamentalHz >= 32.0f && tracks[j].fundamentalHz <= 2500.0f
+                    && !isDrumAnchorRole(tracks[j].role) && !isDrumAnchorRole(self.role))
+                {
+                    const auto carveHarmonic = [&](float harmHz, float maxDipDb) {
+                        if (harmHz < 50.0f || harmHz > 14000.0f) return;
+                        int bestB = -1;
+                        float bestD = 1.0e9f;
+                        for (int b24 = 2; b24 < kNumBands24 - 1; ++b24)
+                        {
+                            const float d = std::abs(std::log2(kBand24CenterHz[static_cast<size_t>(b24)] / harmHz));
+                            if (d < bestD) { bestD = d; bestB = b24; }
+                        }
+                        if (bestB >= 0 && bestD < 0.28f && self.bands24[static_cast<size_t>(bestB)] > 0.025f)
+                        {
+                            const float scaledDip = maxDipDb * unmaskScale * spatialProx;
+                            out.unmask24Db[static_cast<size_t>(bestB)] = std::min(
+                                out.unmask24Db[static_cast<size_t>(bestB)],
+                                std::clamp(scaledDip, -2.5f, 0.0f));
+                        }
+                    };
+                    carveHarmonic(tracks[j].fundamentalHz * 2.0f, -1.1f);
+                    carveHarmonic(tracks[j].fundamentalHz * 3.0f, -0.7f);
+                }
+            }
+
+            // Key-Aware Fundamental Protection on 1/3-octave unmask24Db: preserve musical root body
+            if (self.fundamentalHz >= 32.0f)
+            {
+                int fundBand24 = 0;
+                float bestDist = 1.0e9f;
+                for (int b24 = 0; b24 < kNumBands24; ++b24)
+                {
+                    const float dist = std::abs(std::log2(kBand24CenterHz[static_cast<size_t>(b24)] / self.fundamentalHz));
+                    if (dist < bestDist)
+                    {
+                        bestDist = dist;
+                        fundBand24 = b24;
+                    }
+                }
+                out.unmask24Db[static_cast<size_t>(fundBand24)] = std::max(
+                    out.unmask24Db[static_cast<size_t>(fundBand24)], -1.5f);
             }
 
             // Pick top 3 distinct 1/3-octave surgical notches (separated by >= 2 bands)
@@ -1962,32 +2368,292 @@ public:
                     antiOverlapDb = 0.5f;
             }
             const float selfLvlDb = perceptualLevelDb(self);
+            if (selfLvlDb < desiredDb - 4.0f && antiOverlapDb < 0.0f)
+                antiOverlapDb = 0.0f;
             const float liveCrestOff = (self.dynamicRangePlr > 13.0f) ? 0.6f : (self.dynamicRangePlr < 6.0f ? -0.6f : 0.0f);
-            out.recommendedGainDb = std::clamp(desiredDb - selfLvlDb + liveCrestOff + antiOverlapDb * settings.autoGainAmount, -10.5f, 10.5f) * settings.autoGainAmount;
+            float rawGainDb = desiredDb - selfLvlDb + liveCrestOff + antiOverlapDb * settings.autoGainAmount;
+            if (self.role != InstrumentRole::BackgroundNoise && self.role != InstrumentRole::FoleyAmbience
+                && self.stereoCorrelation > 0.15f
+                && selfLvlDb < mixRefDb - 10.5f)
+            {
+                const float minAudibleGain = std::clamp((mixRefDb - 10.5f) - selfLvlDb, -6.5f, 13.5f);
+                rawGainDb = std::max(rawGainDb, minAudibleGain);
+            }
+            out.recommendedGainDb = std::clamp(rawGainDb, -16.5f, 14.0f) * settings.autoGainAmount;
         }
 
         out.kickDuckStrength = std::clamp(selfProf.kickDuckScale * settings.sidechainAmount * genreCfg.sidechainBias * sectionSidechainBoost, 0.0f, 1.0f);
         out.leadDuckStrength = std::clamp(selfProf.leadDuckScale * settings.sidechainAmount * genreCfg.sidechainBias * 0.70f, 0.0f, 1.0f);
 
-        // 8. AI DUCKING STEREO DELAY & SURGICAL TAIL TIGHTENER
+        // 8. AI DUCKING STEREO DELAY & SURGICAL TAIL TIGHTENER + TRANSIENT-VS-SUSTAIN SHAPER
         const float delaySectionMult = (out.detectedSection == MixSection::Breakdown) ? 1.25f : 1.0f;
         const float tightenSectionMult = (out.detectedSection == MixSection::Drop) ? 1.20f : 0.85f;
-        out.recommendedDelayMix = std::clamp(selfProf.delayScale * settings.delayAmount * delaySectionMult * 0.36f, 0.0f, 0.38f);
-        out.recommendedTighten = std::clamp(selfProf.tightenScale * settings.tightenAmount * tightenSectionMult, 0.0f, 1.0f);
+        const bool isDryLowRole = isDrumAnchorRole(self.role) || isBassFamilyRole(self.role);
+        const bool hasVocalDelayClash = std::any_of(tracks.begin(), tracks.end(), [&self](const MixTrackSnapshot& t) {
+            return t.instanceId != self.instanceId && t.isActive && t.rmsDb > -42.0f
+                && (t.role == InstrumentRole::VocalLead || t.role == InstrumentRole::VocalBus);
+        }) && !isLeadFocusRole(self.role) && self.role != InstrumentRole::BackingVocals
+           && (self.bandEnergies[3] + self.bandEnergies[4]) > 0.30f;
+        const float delayVocalDuck = hasVocalDelayClash ? 0.78f : 1.0f;
+        out.recommendedDelayMix = isDryLowRole
+            ? 0.0f
+            : std::clamp(selfProf.delayScale * settings.delayAmount * delaySectionMult * delayVocalDuck * 0.36f, 0.0f, 0.38f);
 
-        // 9. AI KICK / SUB / DRUMLOOP / SNARE / LAYERED SYNTH PHASE ALIGNMENT (v45.0 / v61.0 / v85.0)
-        const bool isLayeredSynth = (self.role == InstrumentRole::LeadSynth || self.role == InstrumentRole::PluckArp);
+        // v75.0 End-of-Phrase Delay Throw + Split-Band Bass Crossover + >4kHz L/R Symmetry Bias
+        out.throwDelayMix = ((self.role == InstrumentRole::VocalLead || self.role == InstrumentRole::LeadSynth)
+                             && settings.delayAmount > 0.05f)
+            ? std::clamp(settings.delayAmount * 0.38f + 0.08f, 0.0f, 0.42f)
+            : 0.0f;
+
+        out.bassSubCrossoverHz = 120.0f;
+        out.upperBassGrowlDrive = 0.0f;
+        if (isBassFamilyRole(self.role) && self.isActive)
+        {
+            out.bassSubCrossoverHz = (self.role == InstrumentRole::Sub808) ? 105.0f : 135.0f;
+            const float upperBassShare = self.bands24[6] + self.bands24[7] + self.bands24[8]; // 100-158 Hz
+            if (upperBassShare < 0.16f)
+                out.upperBassGrowlDrive = std::clamp((0.18f - upperBassShare) * 2.2f, 0.08f, 0.42f);
+        }
+
+        {
+            float hiL = 0.0f, hiR = 0.0f;
+            for (const auto& t : tracks)
+            {
+                if (!t.isActive || t.role == InstrumentRole::MasterBus)
+                    continue;
+                const float hiE = (t.bandEnergies[5] + t.bandEnergies[6]) * std::max(0.01f, t.rmsLinear);
+                if (t.currentPan < -0.10f)
+                    hiL += hiE * std::abs(t.currentPan);
+                else if (t.currentPan > 0.10f)
+                    hiR += hiE * std::abs(t.currentPan);
+            }
+            const float hiSum = hiL + hiR;
+            out.highBandLRSymmetryBias = (hiSum > 1.0e-4f)
+                ? std::clamp(((hiL - hiR) / hiSum) * 0.22f, -0.25f, 0.25f)
+                : 0.0f;
+        }
+
+        // v76.0 Pitch-Tracked Sub-Bass Note Leveler (equal-energy compensation relative to 65 Hz C2)
+        out.subNoteLevelTrimDb = 0.0f;
+        if (isBassFamilyRole(self.role) && self.isActive && self.fundamentalHz >= 28.0f && self.fundamentalHz <= 140.0f)
+        {
+            if (self.fundamentalHz >= 60.0f && self.fundamentalHz <= 95.0f)
+                out.subNoteLevelTrimDb = -std::clamp((self.fundamentalHz - 58.0f) * 0.055f, 0.4f, 2.2f);
+            else if (self.fundamentalHz < 46.0f)
+                out.subNoteLevelTrimDb = std::clamp((46.0f - self.fundamentalHz) * 0.11f, 0.3f, 1.8f);
+        }
+
+        // v76.0 Coupled "De-Box & Air" See-Saw Tilt EQ
+        out.deBoxAirTiltDb = 0.0f;
+        if (self.isActive && self.role != InstrumentRole::MasterBus && !isBassFamilyRole(self.role))
+        {
+            const float boxSum = self.bands24[11] + self.bands24[12] + self.bands24[13]; // 316-501 Hz
+            const float airSum = self.bands24[22] + self.bands24[23];                     // >6.6 kHz
+            if (boxSum > 0.28f && airSum < 0.08f)
+                out.deBoxAirTiltDb = std::clamp((boxSum - 0.26f) * 4.5f, 0.4f, 2.4f);
+        }
+
+        // v76.0 Interactive Call-and-Response Melodic Choreography
+        out.melodicCallResponseBias = 0.0f;
+        {
+            auto isMelodicVoice = [](InstrumentRole r) noexcept {
+                return r == InstrumentRole::Guitar || r == InstrumentRole::ElectricGuitar
+                    || r == InstrumentRole::AcousticGuitar || r == InstrumentRole::PianoKeys
+                    || r == InstrumentRole::LeadSynth || r == InstrumentRole::PluckArp;
+            };
+            if (self.isActive && isMelodicVoice(self.role))
+            {
+                float maxOtherRms = -90.0f;
+                for (const auto& t : tracks)
+                {
+                    if (t.instanceId != self.instanceId && t.isActive && isMelodicVoice(t.role))
+                        maxOtherRms = std::max(maxOtherRms, t.rmsDb);
+                }
+                if (maxOtherRms > -45.0f)
+                    out.melodicCallResponseBias = std::clamp((self.rmsDb - maxOtherRms) / 6.0f, -1.0f, 1.0f);
+            }
+        }
+
+        // v77.0 Kick-vs-808 Frequency-Collision Detangler
+        out.kick808CollisionHz = 0.0f;
+        out.kick808CarveDb = 0.0f;
+        out.kickPunchShiftHz = 0.0f;
+        if (self.isActive && self.fundamentalHz >= 38.0f && self.fundamentalHz <= 90.0f
+            && (self.role == InstrumentRole::Sub808 || self.role == InstrumentRole::Kick))
+        {
+            for (const auto& t : tracks)
+            {
+                if (!t.isActive || t.instanceId == self.instanceId || t.fundamentalHz < 38.0f)
+                    continue;
+                if (self.role == InstrumentRole::Sub808 && t.role == InstrumentRole::Kick
+                    && std::abs(self.fundamentalHz - t.fundamentalHz) <= 6.0f)
+                {
+                    out.kick808CollisionHz = t.fundamentalHz;
+                    out.kick808CarveDb = -3.2f;
+                    break;
+                }
+                if (self.role == InstrumentRole::Kick && t.role == InstrumentRole::Sub808
+                    && std::abs(self.fundamentalHz - t.fundamentalHz) <= 6.0f)
+                {
+                    out.kick808CollisionHz = self.fundamentalHz;
+                    out.kickPunchShiftHz = 15.0f;
+                    break;
+                }
+            }
+        }
+
+        // v77.0 Smart FX-Return Width Tapering & Transient Ducking
+        out.fxReturnMonoBelowHz = 300.0f;
+        out.fxReturnTransientDuckDb = 0.0f;
+        if ((out.recommendedReverbMix > 0.02f || out.recommendedDelayMix > 0.02f)
+            && std::any_of(tracks.begin(), tracks.end(), [](const MixTrackSnapshot& t) {
+                return t.isActive && t.rmsDb > -35.0f
+                    && (t.role == InstrumentRole::VocalLead || t.role == InstrumentRole::SnareClap);
+            }))
+        {
+            out.fxReturnTransientDuckDb = -3.0f;
+        }
+
+        // v78.0 Sibilance-Aware Vocal Presence/Air Exciter, Genre Bass-Mono Slope, -18 dBFS Gain-Staging & Dual De-Harsher
+        out.vocalSibilanceAwareAirScale = 1.0f;
+        if (self.isActive && self.role == InstrumentRole::VocalLead)
+        {
+            const float sibEnergy = self.bands24[22]; // 6.7 kHz sibilance band
+            if (sibEnergy > 0.22f)
+                out.vocalSibilanceAwareAirScale = std::clamp(1.0f - (sibEnergy - 0.20f) * 3.0f, 0.45f, 1.0f);
+            else if (sibEnergy < 0.14f)
+                out.vocalSibilanceAwareAirScale = 1.18f;
+        }
+
+        if (settings.genre == GenreProfile::RockIndieLive || settings.genre == GenreProfile::CinematicOrchestral)
+            out.bassMonoSlopeDbOct = 12;
+        else if ((settings.genre == GenreProfile::TechnoHouse || settings.genre == GenreProfile::HipHop808Drill
+                  || settings.genre == GenreProfile::DnBDubstepTrap) && self.band3Corr[0] < 0.70f)
+            out.bassMonoSlopeDbOct = 48;
+        else
+            out.bassMonoSlopeDbOct = 24;
+
+        out.preFaderCalibTrimDb = (self.isActive && self.role != InstrumentRole::MasterBus && self.rmsDb > -60.0f)
+            ? std::clamp(-18.0f - self.rmsDb, -12.0f, 12.0f)
+            : 0.0f;
+
+        out.secondaryHarshFreqHz = 0.0f;
+        out.secondaryHarshDipDb = 0.0f;
+        if (self.isActive && self.role != InstrumentRole::MasterBus && settings.deHarshAmount > 0.05f)
+        {
+            float bestRatio = 1.60f;
+            int bestB = -1;
+            for (int b = 19; b <= 22; ++b) // 1995..6683 Hz
+            {
+                const float f = kBand24CenterHz[static_cast<size_t>(b)];
+                if (std::abs(f - self.resonanceFreqHz) < 500.0f)
+                    continue;
+                const float nb = 0.5f * (self.bands24[static_cast<size_t>(b - 1)] + self.bands24[static_cast<size_t>(b + 1)]);
+                const float r = self.bands24[static_cast<size_t>(b)] / std::max(1.0e-5f, nb);
+                if (r > bestRatio && self.bands24[static_cast<size_t>(b)] > 0.06f)
+                {
+                    bestRatio = r;
+                    bestB = b;
+                }
+            }
+            if (bestB >= 0)
+            {
+                out.secondaryHarshFreqHz = kBand24CenterHz[static_cast<size_t>(bestB)];
+                out.secondaryHarshDipDb = -std::clamp((bestRatio - 1.50f) * 2.4f * settings.deHarshAmount, 0.5f, 3.8f);
+            }
+        }
+
+        // v79.0 Drum Bus Parallel Glue Blender, Mono-Safe Widener Selector & Bass-to-Vocal Mid Guard
+        out.drumBusGlueBlend = 0.0f;
+        if (self.isActive && (self.role == InstrumentRole::DrumBus || self.role == InstrumentRole::DrumLoop
+                              || self.role == InstrumentRole::Kick || self.role == InstrumentRole::SnareClap))
+        {
+            const float crestNorm = std::clamp((self.dynamicRangePlr - 6.0f) / 10.0f, 0.15f, 1.0f);
+            const float tempoScale = (settings.bpm <= 130.0) ? 1.15f : 0.85f;
+            out.drumBusGlueBlend = std::clamp(0.22f * crestNorm * tempoScale * std::clamp(settings.aiPolishMacro, 0.2f, 1.0f), 0.0f, 0.45f);
+        }
+
+        out.widenerMode = 0;
+        if (self.isActive && (self.role == InstrumentRole::SupersawChords || self.role == InstrumentRole::PadFXRiser
+                              || self.role == InstrumentRole::ElectricGuitar || self.role == InstrumentRole::AcousticGuitar
+                              || self.role == InstrumentRole::PluckArp))
+        {
+            out.widenerMode = (self.stereoCorrelation < 0.55f) ? 2 : 1; // 2=MidSideAirLift, 1=MicroPitchDoubler
+        }
+
+        out.bassVocalMidCarveDb = 0.0f;
+        if (self.isActive && (self.role == InstrumentRole::BassReese || self.role == InstrumentRole::ElectricBass)
+            && std::any_of(tracks.begin(), tracks.end(), [](const MixTrackSnapshot& t) {
+                return t.isActive && t.role == InstrumentRole::VocalLead && t.rmsDb > -40.0f;
+            }))
+        {
+            const float harmShare = self.bands24[15] + self.bands24[16] + self.bands24[17] + self.bands24[18]; // 794..1585 Hz
+            if (harmShare > 0.14f)
+                out.bassVocalMidCarveDb = -std::clamp((harmShare - 0.12f) * 9.0f, 0.8f, 3.0f);
+        }
+
+        // v80.0 Low-End Attack/Tail Sculptor, Drum Width Envelope & Mono Side-Trim Repair
+        out.lowEndAttackPunchDb = 0.0f;
+        out.lowEndTailTightenScale = 1.0f;
+        if (self.isActive && (self.role == InstrumentRole::Kick || isBassFamilyRole(self.role)))
+        {
+            if (self.transientRatio < 0.35f)
+                out.lowEndAttackPunchDb = std::clamp((0.38f - self.transientRatio) * 5.0f, 0.4f, 2.2f);
+            if (self.dynamicRangePlr < 8.5f)
+                out.lowEndTailTightenScale = std::clamp(0.68f + (self.dynamicRangePlr - 4.0f) * 0.06f, 0.65f, 0.96f);
+        }
+
+        out.drumTransientWidthScale = 1.0f;
+        out.drumTailWidthScale = 1.0f;
+        if (self.isActive && (self.role == InstrumentRole::HiHatPerc || self.role == InstrumentRole::CymbalsCrash
+                              || self.role == InstrumentRole::DrumLoop))
+        {
+            out.drumTransientWidthScale = 0.82f;
+            out.drumTailWidthScale = 1.16f;
+        }
+
+        out.monoRepairSideTrimDb = 0.0f;
+        if (self.isActive && self.role != InstrumentRole::MasterBus
+            && (self.stereoCorrelation < 0.25f || std::min(self.band3Corr[0], self.band3Corr[1]) < 0.20f))
+        {
+            const float worstCorr = std::min(self.stereoCorrelation, std::min(self.band3Corr[0], self.band3Corr[1]));
+            out.monoRepairSideTrimDb = -std::clamp((0.28f - worstCorr) * 6.5f, 1.2f, 4.2f);
+        }
+
+        float tempoTightenAdj = 0.0f;
+        if (settings.bpm >= 145.0 && (selfProf.stemGroup == StemGroup::Drums || self.role == InstrumentRole::PluckArp))
+            tempoTightenAdj = 0.14f;
+        else if (settings.bpm <= 115.0 && self.dynamicRangePlr > 11.0f
+                 && (self.role == InstrumentRole::SnareClap || self.role == InstrumentRole::Guitar || self.role == InstrumentRole::AcousticGuitar))
+        {
+            tempoTightenAdj = -0.10f;
+            out.transientDrive = std::clamp(out.transientDrive + 0.10f, -1.0f, 1.0f);
+        }
+        out.recommendedTighten = std::clamp(selfProf.tightenScale * settings.tightenAmount * tightenSectionMult + tempoTightenAdj, 0.0f, 1.0f);
+
+        // 9. AI MULTI-TRACK PHASE ALIGNMENT (Kick/Sub/DrumLoop/Snare + Layered Guitars/Synths/Overheads)
+        const bool isLayeredPairRole = (self.role == InstrumentRole::LeadSynth
+                                     || self.role == InstrumentRole::PluckArp
+                                     || self.role == InstrumentRole::SupersawChords
+                                     || self.role == InstrumentRole::Guitar
+                                     || self.role == InstrumentRole::ElectricGuitar
+                                     || self.role == InstrumentRole::AcousticGuitar
+                                     || self.role == InstrumentRole::PianoKeys
+                                     || self.role == InstrumentRole::Percussion
+                                     || self.role == InstrumentRole::Toms808Tom
+                                     || self.role == InstrumentRole::CymbalsCrash
+                                     || self.role == InstrumentRole::HiHatPerc);
         if (settings.phaseAlignEnabled && self.rmsDb > -48.0f &&
             (self.role == InstrumentRole::Sub808 || self.role == InstrumentRole::BassReese ||
              self.role == InstrumentRole::ElectricBass || self.role == InstrumentRole::SubBassSynth ||
-             self.role == InstrumentRole::DrumLoop || self.role == InstrumentRole::SnareClap || isLayeredSynth))
+             self.role == InstrumentRole::DrumLoop || self.role == InstrumentRole::SnareClap || isLayeredPairRole))
         {
             const MixTrackSnapshot* anchorTrack = nullptr;
             for (const auto& t : tracks)
             {
                 if (t.instanceId == self.instanceId || !t.isActive || t.rmsDb <= -48.0f)
                     continue;
-                if (isLayeredSynth)
+                if (isLayeredPairRole)
                 {
                     if (t.role == self.role && t.instanceId < self.instanceId)
                     {
@@ -2060,9 +2726,21 @@ public:
             }
         }
 
-        // 11. v5.0/v30.8 AI MID/SIDE UNMASKING + DE-ESSER + PLR-SAFE 3-BAND OTT + DUCKING HALL REVERB
+        // 11. v5.0/v30.8 AI MID/SIDE UNMASKING + PHRASE-AWARE VOCAL POCKET + GROOVE-LOCKED REVERB
+        const bool activeVocalPresent = std::any_of(tracks.begin(), tracks.end(),
+            [&self](const MixTrackSnapshot& t) {
+                return t.instanceId != self.instanceId && t.isActive && t.rmsDb > -42.0f
+                    && (t.role == InstrumentRole::VocalLead || t.role == InstrumentRole::VocalBus);
+            });
+        const bool isMidRangeStereoRole = (self.role == InstrumentRole::Guitar
+                                        || self.role == InstrumentRole::ElectricGuitar
+                                        || self.role == InstrumentRole::AcousticGuitar
+                                        || self.role == InstrumentRole::PianoKeys
+                                        || self.role == InstrumentRole::OrganRhodes
+                                        || self.role == InstrumentRole::PluckArp);
         const bool isWideStereoRole = (self.role == InstrumentRole::SupersawChords ||
                                        self.role == InstrumentRole::PadFXRiser ||
+                                       (activeVocalPresent && isMidRangeStereoRole && self.stereoCorrelation < 0.88f) ||
                                        (self.stereoCorrelation < 0.78f &&
                                         self.role != InstrumentRole::Kick &&
                                         self.role != InstrumentRole::Sub808 &&
@@ -2070,6 +2748,22 @@ public:
                                         self.role != InstrumentRole::MasterBus));
         const bool hasAnyCarve = (out.unmaskEq4Db[1] < -0.25f || out.unmaskEq4Db[2] < -0.25f || out.unmaskEq4Db[3] < -0.25f);
         out.midOnlyUnmaskActive = settings.midSideUnmaskEnabled && isWideStereoRole && hasAnyCarve;
+
+        // v72.0 Mid/Side Spectral Unmasking & L/R Balance Guard
+        out.sideUnmask24Db.fill(0.0f);
+        if (out.midOnlyUnmaskActive)
+        {
+            // When carving Mid for Vocal/Lead clarity, gently lift Side upper-mids/air (+0.35x of Mid dip, capped at +1.4 dB)
+            for (int b = 12; b < kNumBands24; ++b)
+            {
+                const float midDip = out.unmask24Db[static_cast<size_t>(b)];
+                if (midDip < -0.20f)
+                    out.sideUnmask24Db[static_cast<size_t>(b)] = std::clamp(-midDip * 0.35f, 0.0f, 1.4f);
+            }
+        }
+        out.lrSpectralTrimDb = (std::abs(out.mixLRBalance) > 0.08f)
+            ? std::clamp(-out.mixLRBalance * 1.8f, -1.5f, 1.5f)
+            : 0.0f;
 
         out.recommendedDeEss = std::clamp(selfProf.deEssScale * settings.deEssAmount, 0.0f, 1.0f);
         if (self.role == InstrumentRole::VocalLead || self.role == InstrumentRole::VocalBus ||
@@ -2096,8 +2790,110 @@ public:
             out.recommendedOtt = 0.0f;
         }
 
+        const auto groovePlan = computeGrooveTimingPlan(static_cast<float>(settings.bpm));
+        const auto densityPlan = computeArrangementDensityPlan(tracks);
         const float verbSectionMult = (out.detectedSection == MixSection::Breakdown) ? 1.35f : 0.85f;
-        out.recommendedReverbMix = std::clamp(selfProf.reverbScale * settings.reverbAmount * verbSectionMult * 0.42f, 0.0f, 0.42f);
+        const float vocalVerbDuck = (activeVocalPresent && !isLeadFocusRole(self.role)
+                                     && self.role != InstrumentRole::BackingVocals
+                                     && (self.bandEnergies[3] + self.bandEnergies[4]) > 0.30f)
+            ? 0.78f : 1.0f;
+        out.recommendedReverbDecayScale = groovePlan.reverbDecayScale;
+        float refVerbTarget = 1.0f;
+        if (settings.hasRefRoomProfile && settings.refMatchAmount > 0.01f)
+        {
+            const float refDecayRatio = std::clamp(settings.refReverbDecayMs / 950.0f, 0.55f, 1.50f);
+            out.recommendedReverbDecayScale = std::clamp(
+                out.recommendedReverbDecayScale * (1.0f - 0.55f * settings.refMatchAmount)
+                    + refDecayRatio * (0.55f * settings.refMatchAmount),
+                0.55f, 1.50f);
+            refVerbTarget = std::clamp(settings.refReverbWetHint / 0.16f, 0.55f, 1.65f);
+        }
+        out.recommendedReverbMix = std::clamp(
+            selfProf.reverbScale * settings.reverbAmount * verbSectionMult * out.recommendedReverbDecayScale
+                * densityPlan.reverbTightenScale * vocalVerbDuck * refVerbTarget * 0.42f,
+            0.0f, 0.42f);
+
+        // Arrangement-density width choreography on secondary non-hero stereo layers
+        out.hookWidthChoreographyScale = 1.0f;
+        if (self.userPriority != 1 && self.role != InstrumentRole::MasterBus
+            && self.role != InstrumentRole::Kick && self.role != InstrumentRole::Sub808
+            && self.role != InstrumentRole::VocalLead && out.recommendedWidth > 0.35f)
+        {
+            const float tasteW = std::clamp(settings.tasteWidthScale, 0.90f, 1.10f);
+            // v73.0 Dynamic Hook-Expansion Stereo Choreography: tighten verses/buildups so Drop hits wider
+            if (out.detectedSection == MixSection::Breakdown || out.detectedSection == MixSection::Buildup)
+                out.hookWidthChoreographyScale = 0.85f;
+            else if (out.detectedSection == MixSection::Drop)
+                out.hookWidthChoreographyScale = 1.06f;
+            const float choreoScale = !settings.autoWidthFitEnabled ? out.hookWidthChoreographyScale : 1.0f;
+            out.recommendedWidth = std::clamp(
+                out.recommendedWidth * densityPlan.secondaryWidthScale * tasteW * choreoScale,
+                0.10f, 1.55f);
+        }
+
+        // v73.0 In-Key Harmonic Saturation & Sub-Octave Exciter
+        out.inKeyHarmonicFocusHz = 0.0f;
+        out.inKeySubHarmonicScale = 1.0f;
+        if (self.isActive && self.role != InstrumentRole::MasterBus && self.fundamentalHz >= 32.0f && self.fundamentalHz <= 500.0f)
+        {
+            out.inKeyHarmonicFocusHz = self.fundamentalHz;
+            const auto keyConsensus = estimateSongKeyConsensus(tracks);
+            const int pc = (self.midiNote >= 0) ? (self.midiNote % 12) : -1;
+            if (keyConsensus.valid && keyConsensus.confidence >= 0.40f && pc >= 0)
+            {
+                const bool keyAligned = (pc == keyConsensus.rootPitchClass
+                                         || ((pc - keyConsensus.rootPitchClass + 12) % 12) == 7);
+                out.inKeySubHarmonicScale = keyAligned ? 1.24f : 0.85f;
+            }
+            else
+            {
+                out.inKeySubHarmonicScale = 1.0f;
+            }
+            if (self.role == InstrumentRole::Sub808 || self.role == InstrumentRole::BassReese ||
+                self.role == InstrumentRole::ElectricBass)
+            {
+                out.recommendedSubBoost = std::clamp(out.recommendedSubBoost * out.inKeySubHarmonicScale, 0.0f, 1.0f);
+            }
+        }
+
+        // v73.0 Virtual Multi-Track Bus Grouping & Auto-Glue (when no manual DAW Group Bus is active)
+        out.virtualBusGroup = 0;
+        out.virtualBusGlueDb = 0.0f;
+        out.virtualBusCompMix = 0.0f;
+        if (!out.hasActiveParentBus && self.isActive && self.role != InstrumentRole::MasterBus)
+        {
+            const auto sg = getRoleProfile(self.role).stemGroup;
+            out.virtualBusGroup = (sg == StemGroup::Drums) ? 1
+                                : (sg == StemGroup::Bass) ? 2
+                                : (sg == StemGroup::Vocals) ? 3 : 4;
+            int groupMembers = 0;
+            for (const auto& t : tracks)
+                if (t.isActive && t.role != InstrumentRole::MasterBus && getRoleProfile(t.role).stemGroup == sg)
+                    ++groupMembers;
+            if (groupMembers >= 2)
+            {
+                const float macroPolish = std::clamp(settings.aiPolishMacro, 0.0f, 1.0f);
+                out.virtualBusCompMix = std::clamp(0.14f * macroPolish, 0.0f, 0.30f);
+                out.virtualBusGlueDb = (sg == StemGroup::Drums) ? 0.35f : (sg == StemGroup::Vocals ? 0.25f : -0.20f);
+            }
+        }
+
+        // Drum transient-preserving guard when competing bass/mid layers threaten to bury Kick/Snare
+        const auto drumGuard = computeDrumTransientProtection(tracks, self);
+        if (drumGuard.buried)
+        {
+            out.transientDrive = std::clamp(out.transientDrive + drumGuard.transientPunchBoost, -1.0f, 1.0f);
+            if (drumGuard.minCompAttackMs > 0.0f)
+                out.aiCompAttackMs = std::max(out.aiCompAttackMs, drumGuard.minCompAttackMs);
+        }
+
+        // Apply gentle personal mix-taste nudges when enabled for this genre
+        if (std::abs(settings.tasteVocalBalanceDb) > 0.02f
+            && (self.role == InstrumentRole::VocalLead || self.role == InstrumentRole::VocalBus))
+            out.recommendedGainDb = std::clamp(out.recommendedGainDb + std::clamp(settings.tasteVocalBalanceDb, -1.5f, 1.5f) * 0.5f, -12.0f, 12.0f);
+        if (std::abs(settings.tasteBassWeightDb) > 0.02f
+            && getRoleProfile(self.role).stemGroup == StemGroup::Bass)
+            out.recommendedGainDb = std::clamp(out.recommendedGainDb + std::clamp(settings.tasteBassWeightDb, -1.5f, 1.5f) * 0.5f, -12.0f, 12.0f);
 
         // v30.0 Global Wet-FX Budget Guard: prevent stacked reverb/delay wash across dense mixes
         if (settings.proCleanMixEnabled)
@@ -2137,6 +2933,11 @@ public:
                 }
                 if (hasKickOrSub)
                     hpf += 20.0f;
+            }
+            if (self.userPriority != 1 && !isDrumAnchorRole(self.role)
+                && !isBassFamilyRole(self.role) && !isLeadFocusRole(self.role))
+            {
+                hpf += densityPlan.secondaryHpfLiftHz;
             }
             if (self.fundamentalHz >= 32.0f && self.role != InstrumentRole::HiHatPerc)
                 hpf = std::min(hpf, std::max(24.0f, self.fundamentalHz * 0.72f));
@@ -2233,7 +3034,34 @@ public:
             }
         }
 
+        // v74.0 Polyphonic Chord-Register & Low-Interval Mud Solver (158-316 Hz across Piano/Guitar/Pads)
+        out.lowIntervalMudDipDb = 0.0f;
+        {
+            auto isPolyHarmonic = [](InstrumentRole r) noexcept {
+                return r == InstrumentRole::PianoKeys || r == InstrumentRole::OrganRhodes
+                    || r == InstrumentRole::Guitar || r == InstrumentRole::AcousticGuitar
+                    || r == InstrumentRole::ElectricGuitar || r == InstrumentRole::SupersawChords
+                    || r == InstrumentRole::PadFXRiser;
+            };
+            if (self.isActive && isPolyHarmonic(self.role))
+            {
+                int polyCount = 0;
+                float polyLowMidSum = 0.0f;
+                for (const auto& t : tracks)
+                {
+                    if (!t.isActive || !isPolyHarmonic(t.role))
+                        continue;
+                    ++polyCount;
+                    polyLowMidSum += t.bands24[8] + t.bands24[9] + t.bands24[10] + t.bands24[11];
+                }
+                const float selfLoMid = self.bands24[8] + self.bands24[9] + self.bands24[10] + self.bands24[11];
+                if (polyCount >= 2 && polyLowMidSum > 0.36f && selfLoMid > 0.16f)
+                    out.lowIntervalMudDipDb = -std::clamp((selfLoMid - 0.14f) * 8.5f * polish, 0.6f, 3.2f);
+            }
+        }
+
         // AI Parallel "NY Punch" Compression (PLR-adaptive electronic density)
+        out.parallelMakeupTrimDb = 0.0f;
         if (settings.parallelPunchAmount > 0.01f && self.isActive && self.role != InstrumentRole::MasterBus)
         {
             const float roleNy = (self.role == InstrumentRole::Kick || self.role == InstrumentRole::SnareClap) ? 0.90f
@@ -2241,14 +3069,43 @@ public:
                                : (self.role == InstrumentRole::PluckArp) ? 0.50f : 0.20f;
             const float plrFactor = std::clamp((self.dynamicRangePlr - 5.0f) / 10.0f, 0.25f, 1.15f);
             out.parallelCrushMix = std::clamp(roleNy * plrFactor * settings.parallelPunchAmount * polish * 0.42f, 0.0f, 0.45f);
+            // v74.0 Loudness-Compensated Parallel Processing: keep perceived fader level constant
+            if (out.parallelCrushMix > 0.01f)
+                out.parallelMakeupTrimDb = std::clamp(-out.parallelCrushMix * 2.8f, -1.6f, 0.0f);
         }
 
         // AI Mono-Safe Stereo Doubler (micro-pitch shimmer for narrow mono Vocals/Plucks/Leads)
+        out.doublerDropBoost = 0.0f;
+        out.doublerConsonantDuck = 0.0f;
         if (settings.doublerAmount > 0.01f && self.isActive && self.stereoCorrelation > 0.72f &&
             (self.role == InstrumentRole::VocalLead || self.role == InstrumentRole::PluckArp || self.role == InstrumentRole::SupersawChords))
         {
             const float monoNarrow = std::clamp((self.stereoCorrelation - 0.70f) / 0.30f, 0.0f, 1.0f);
-            out.doublerMix = std::clamp(monoNarrow * settings.doublerAmount * polish * 0.36f, 0.0f, 0.38f);
+            if (self.role == InstrumentRole::VocalLead)
+            {
+                if (out.detectedSection == MixSection::Drop)
+                    out.doublerDropBoost = 0.10f * polish;
+                out.doublerConsonantDuck = (settings.vocalCleanEnabled || out.recommendedDeEss > 0.20f) ? 0.55f : 0.25f;
+            }
+            out.doublerMix = std::clamp(monoNarrow * settings.doublerAmount * polish * 0.36f + out.doublerDropBoost, 0.0f, 0.38f);
+        }
+
+        // v72.0 AI Micro-Timing & Groove Pocket Alignment
+        {
+            float kickTr = 0.5f;
+            for (const auto& t : tracks)
+            {
+                if (t.isActive && t.role == InstrumentRole::Kick)
+                {
+                    kickTr = t.transientRatio;
+                    break;
+                }
+            }
+            const auto pocket = computePocketAlignment(static_cast<float>(settings.bpm),
+                                                       static_cast<int>(self.role),
+                                                       kickTr,
+                                                       self.transientRatio);
+            out.recommendedPocketDelayMs = pocket.pocketOffsetMs;
         }
 
         // 19. v9.0 / v58.0 Subtle AI Contrast-Panned Space (gentle ±0.35x keeps stereo room balanced)
@@ -3081,6 +3938,77 @@ public:
         out.effectiveCleanerAmount = (!skipCleaner) ? std::clamp(settings.studioCleanerAmount * polish, 0.0f, 1.0f) : 0.0f;
         out.vocalDePlosiveActive = settings.vocalCleanEnabled && (self.role == InstrumentRole::VocalLead);
 
+        // 26b. v72.0 AI Acoustic Bleed, Mains Hum (50/60 Hz) & Boxy Room-Mode Cleanup
+        out.humDetectHz = 0.0f;
+        out.humNotchDepthDb = 0.0f;
+        out.roomModeHz = 0.0f;
+        out.roomModeDipDb = 0.0f;
+        if (!skipCleaner && self.isActive && self.rmsDb > -65.0f && settings.studioCleanerAmount > 0.05f)
+        {
+            const float cleanScale = std::clamp(settings.studioCleanerAmount * polish, 0.1f, 1.0f);
+            // Check 50 Hz (band 3) vs neighbors (bands 2,4) and 63 Hz (band 4) vs neighbors (bands 3,5)
+            const float b50Ratio = self.bands24[3] / std::max(1e-5f, 0.5f * (self.bands24[2] + self.bands24[4]));
+            const float b60Ratio = self.bands24[4] / std::max(1e-5f, 0.5f * (self.bands24[3] + self.bands24[5]));
+            const bool notSubRole = (self.role != InstrumentRole::Sub808 && self.role != InstrumentRole::BassReese &&
+                                     self.role != InstrumentRole::ElectricBass);
+            if (notSubRole && b50Ratio > 2.35f && self.bands24[3] > 0.025f)
+            {
+                out.humDetectHz = 50.0f;
+                out.humNotchDepthDb = -std::clamp((b50Ratio - 2.0f) * 3.8f * cleanScale, 2.0f, 11.5f);
+            }
+            else if (notSubRole && b60Ratio > 2.35f && self.bands24[4] > 0.025f)
+            {
+                out.humDetectHz = 60.0f;
+                out.humNotchDepthDb = -std::clamp((b60Ratio - 2.0f) * 3.8f * cleanScale, 2.0f, 11.5f);
+            }
+
+            // Boxy room-mode standing-wave peak in 200..501 Hz (bands 9..13)
+            float bestRoomRatio = 1.65f;
+            int bestRoomBand = -1;
+            for (int b = 9; b <= 13; ++b)
+            {
+                const float nb = 0.5f * (self.bands24[static_cast<size_t>(b - 1)] + self.bands24[static_cast<size_t>(b + 1)]);
+                const float ratio = self.bands24[static_cast<size_t>(b)] / std::max(1e-5f, nb);
+                if (ratio > bestRoomRatio && self.bands24[static_cast<size_t>(b)] > 0.04f)
+                {
+                    bestRoomRatio = ratio;
+                    bestRoomBand = b;
+                }
+            }
+            if (bestRoomBand >= 0)
+            {
+                out.roomModeHz = kBand24CenterHz[static_cast<size_t>(bestRoomBand)];
+                out.roomModeDipDb = -std::clamp((bestRoomRatio - 1.55f) * 2.6f * cleanScale, 1.0f, 5.5f);
+            }
+        }
+
+        // 26c. v72.0 Per-Track Transient vs. Tonal Split Processing
+        out.transientBrightDb = 0.0f;
+        out.tonalBodyTiltDb = 0.0f;
+        if (self.role != InstrumentRole::MasterBus && self.isActive)
+        {
+            const float tr = std::clamp(self.transientRatio, 0.0f, 1.0f);
+            if (self.role == InstrumentRole::Kick || self.role == InstrumentRole::SnareClap ||
+                self.role == InstrumentRole::PluckArp || self.role == InstrumentRole::Guitar ||
+                self.role == InstrumentRole::AcousticGuitar || self.role == InstrumentRole::ElectricGuitar ||
+                self.role == InstrumentRole::PianoKeys)
+            {
+                // Crisp attack snap on duller transients; tighten muddy sustain if tilt is dark
+                if (self.spectralTiltDb < -1.5f)
+                    out.transientBrightDb = std::clamp((-self.spectralTiltDb - 1.0f) * 0.45f * polish, 0.0f, 3.0f);
+                if (tr < 0.35f && self.bands24[10] > 0.10f)
+                    out.tonalBodyTiltDb = -std::clamp((0.35f - tr) * 3.5f * polish, 0.0f, 2.0f);
+            }
+            else if (self.role == InstrumentRole::PadFXRiser || self.role == InstrumentRole::StringsBrass)
+            {
+                // Smooth overly sharp attacks on pads while keeping sustain warm
+                if (tr > 0.55f)
+                    out.transientBrightDb = -std::clamp((tr - 0.55f) * 4.0f * polish, 0.0f, 2.2f);
+                if (self.spectralTiltDb > 2.0f)
+                    out.tonalBodyTiltDb = std::clamp((self.spectralTiltDb - 1.5f) * 0.35f * polish, 0.0f, 1.8f);
+            }
+        }
+
         out.inputAutoTrimDb = 0.0f;
         if (settings.inputGuardEnabled && self.isActive && self.role != InstrumentRole::MasterBus && self.rmsDb > -50.0f)
         {
@@ -3260,9 +4188,15 @@ public:
             out.masterSideAirBoostDb = std::clamp(1.8f * finish * airScale * densityScale, 0.0f, 2.4f);
         }
 
-        // 34. v17.0 AI MULTI-VOCAL AUTO-STACKER (Primary Lead Center vs Secondary Backing Vocals Wide L/R!)
+        // 34. v17.0 / v73.0 AI MULTI-VOCAL AUTO-STACKER + BACKING FORMANT-CLASH GUARD
         out.isBackingVocalAutoStacked = false;
-        if (settings.vocalAutoStackEnabled && self.isActive && self.role == InstrumentRole::VocalLead)
+        out.backingFormantGuardDb = 0.0f;
+        out.backingSpreadPan = 0.0f;
+        out.backingDetuneCents = 0.0f;
+        out.backingSpreadDelayMs = 0.0f;
+        if (settings.vocalAutoStackEnabled && self.isActive &&
+            (self.role == InstrumentRole::VocalLead || self.role == InstrumentRole::BackingVocals ||
+             self.role == InstrumentRole::ChoirEnsemble))
         {
             uint64_t primaryVoxId = 0;
             float bestVoxRms = -1.0f;
@@ -3280,14 +4214,16 @@ public:
                     }
                 }
             }
-            if (vocalCount >= 2 && self.instanceId != primaryVoxId)
+            const bool isExplicitBacking = (self.role == InstrumentRole::BackingVocals || self.role == InstrumentRole::ChoirEnsemble);
+            if ((vocalCount >= 2 && self.instanceId != primaryVoxId) || (vocalCount >= 1 && isExplicitBacking))
             {
                 out.isBackingVocalAutoStacked = true;
-                // Assign alternating opposite stereo pan pockets for secondary/backing vocals
                 int backingRank = 0;
                 for (const auto& t : tracks)
                 {
-                    if (t.isActive && t.role == InstrumentRole::VocalLead && t.instanceId != primaryVoxId)
+                    const bool tBacking = (t.role == InstrumentRole::BackingVocals || t.role == InstrumentRole::ChoirEnsemble ||
+                                           (t.role == InstrumentRole::VocalLead && t.instanceId != primaryVoxId));
+                    if (t.isActive && tBacking)
                     {
                         if (t.instanceId == self.instanceId)
                             break;
@@ -3296,8 +4232,12 @@ public:
                 }
                 const float sideSign = (backingRank % 2 == 0) ? -1.0f : 1.0f;
                 const float panMag = (backingRank < 2) ? 0.50f : 0.70f;
-                out.recommendedPan = std::clamp(sideSign * panMag * settings.spread, -0.85f, 0.85f);
-                out.aiEq6Db[4] = std::clamp(out.aiEq6Db[4] - 2.2f, -5.5f, 3.2f); // Carve 3.5kHz for main lead!
+                out.backingSpreadPan = std::clamp(sideSign * panMag * settings.spread, -0.85f, 0.85f);
+                out.recommendedPan = out.backingSpreadPan;
+                out.backingFormantGuardDb = isExplicitBacking ? -2.6f : -2.2f;
+                out.backingDetuneCents = isExplicitBacking ? 9.0f : 6.5f;
+                out.backingSpreadDelayMs = (backingRank % 2 == 0) ? 10.5f : 14.0f;
+                out.aiEq6Db[4] = std::clamp(out.aiEq6Db[4] + out.backingFormantGuardDb, -5.5f, 3.2f); // Carve 2.2-3.8 kHz formant clash for main lead!
                 out.spotlightTrimDb = std::min(out.spotlightTrimDb, -2.0f);
                 const float backingBudget = settings.proCleanMixEnabled ? std::clamp(2.0f / static_cast<float>(std::max(2, vocalCount)), 0.45f, 1.0f) : 1.0f;
                 const float minBackVerb = settings.proCleanMixEnabled ? std::min(0.14f, settings.reverbAmount * 0.50f * backingBudget) : 0.14f;
@@ -3326,8 +4266,104 @@ public:
             out.aiEq6Db[5] = std::clamp(out.aiEq6Db[5] - 0.8f, -5.5f, 3.2f);
         }
 
+        // 37b. Optional ONNX Multi-Track Mix Regressor refinement in live DAW mode
+        if (settings.mixRegressor != nullptr && settings.mixRegressor->isModelLoaded()
+            && self.isActive && !isDrumAnchorRole(self.role) && !isBassFamilyRole(self.role)
+            && !isGroupBusRole(self.role) && self.role != InstrumentRole::MasterBus)
+        {
+            const auto mixCtx = buildMixContextFeatures(tracks);
+            const auto tf = snapshotToAudioFeatures(self);
+            const auto pred = settings.mixRegressor->predict(tf, mixCtx);
+            if (pred.valid)
+            {
+                if (settings.autoGainAmount > 0.01f)
+                    out.recommendedGainDb = std::clamp(out.recommendedGainDb + 0.35f * pred.gainDeltaDb, -16.5f, 14.0f);
+                if (!self.isLocked && !settings.staticStageLockEnabled)
+                {
+                    const float maxP = effectiveMaxPanForTrack(self, settings.spread, genreCfg.spreadBias);
+                    out.recommendedPan = std::clamp(out.recommendedPan + 0.35f * pred.panDelta, -maxP, maxP);
+                }
+                for (size_t eqi = 0; eqi < 6; ++eqi)
+                    out.aiEq6Db[eqi] = std::clamp(out.aiEq6Db[eqi] + 0.35f * pred.eq6DeltaDb[eqi], -5.5f, 3.5f);
+            }
+        }
+
         // 38. v53.0: Phone-Bass harmonic waveshaper retired (keeps sub-bass clean and mud-free)
         out.phoneBassHarmonicAmount = 0.0f;
+
+        // v81.0 Analog Console Crosstalk & Per-Instance Dispersion
+        out.consoleCrosstalkDb = settings.mixAnalogConsoleMode ? -42.0f : 0.0f;
+        out.consoleChannelToleranceDb = 0.0f;
+        if (settings.mixAnalogConsoleMode && self.isActive && self.role != InstrumentRole::MasterBus)
+        {
+            const uint32_t h = static_cast<uint32_t>((self.instanceId * 2654435761ULL) & 0xFFFFu);
+            out.consoleChannelToleranceDb = (static_cast<float>(h) / 32768.0f - 1.0f) * 0.35f;
+        }
+
+        // v81.0 Syllable-Rate Vocal Reverb Pre-Delay & Tail-Damping Adapter
+        out.vocalVerbPreDelayBoostMs = 0.0f;
+        out.vocalVerbHighDampDb = 0.0f;
+        if (self.isActive && (self.role == InstrumentRole::VocalLead || self.role == InstrumentRole::VocalBus)
+            && self.transientRatio > 0.30f)
+        {
+            const float dense = std::clamp((self.transientRatio - 0.30f) / 0.40f, 0.0f, 1.0f);
+            out.vocalVerbPreDelayBoostMs = dense * 18.0f;
+            out.vocalVerbHighDampDb = -dense * 3.5f;
+        }
+
+        // v81.0 Phase-Locked Missing-Fundamental Sub-Bass Translator (< 55 Hz)
+        out.missingFundSubHarmonicDrive = 0.0f;
+        if (self.isActive && (self.role == InstrumentRole::Sub808 || self.role == InstrumentRole::BassReese)
+            && self.fundamentalHz >= 28.0f && self.fundamentalHz < 55.0f)
+        {
+            const float overtoneShare = self.bands24[6] + self.bands24[7]; // 100-126 Hz
+            if (overtoneShare < 0.14f)
+                out.missingFundSubHarmonicDrive = std::clamp((0.16f - overtoneShare) * 2.5f, 0.10f, 0.45f);
+        }
+
+        // v82.0 Clean Sub-Sine Reinforcement (35-60 Hz), Live Mid-Only Vocal Duck & Reverb Character Selector
+        out.cleanSubSineFreqHz = 0.0f;
+        out.cleanSubSineMix = 0.0f;
+        if (self.isActive && (self.role == InstrumentRole::Kick || self.role == InstrumentRole::ElectricBass)
+            && self.fundamentalHz >= 35.0f && self.fundamentalHz <= 75.0f)
+        {
+            const float subShare = self.bands24[1] + self.bands24[2]; // 31.5-39.5 Hz
+            if (subShare < 0.08f)
+            {
+                out.cleanSubSineFreqHz = std::clamp(self.fundamentalHz, 35.0f, 60.0f);
+                out.cleanSubSineMix = std::clamp((0.10f - subShare) * 3.0f, 0.08f, 0.35f);
+            }
+        }
+
+        out.liveMidOnlyVocalDuckDb = (out.midOnlyUnmaskActive && std::any_of(tracks.begin(), tracks.end(), [](const MixTrackSnapshot& t) {
+            return t.isActive && t.role == InstrumentRole::VocalLead && t.rmsDb > -40.0f;
+        })) ? -2.2f : 0.0f;
+
+        if (self.role == InstrumentRole::VocalLead || self.role == InstrumentRole::VocalBus || self.role == InstrumentRole::BackingVocals)
+            out.resolvedReverbCharacter = (settings.genre == GenreProfile::HipHop808Drill) ? 3 : 0; // TightSlap or Plate
+        else if (self.role == InstrumentRole::PadFXRiser || self.role == InstrumentRole::StringsBrass || settings.genre == GenreProfile::CinematicOrchestral)
+            out.resolvedReverbCharacter = 1; // Wide Hall
+        else if (selfProf.stemGroup == StemGroup::Drums || self.role == InstrumentRole::Guitar || self.role == InstrumentRole::AcousticGuitar)
+            out.resolvedReverbCharacter = 2; // Short Room
+        else
+            out.resolvedReverbCharacter = 0; // Plate
+
+        // v81.0 Per-Track EQ Complexity Budget (Anti-Over-Processing Guard)
+        {
+            float sumEq = std::abs(out.studioPultecBoostDb) + std::abs(out.studioPultecDipDb);
+            for (float v : out.aiEq6Db)
+                sumEq += std::abs(v);
+            for (float v : out.unmask24Db)
+                sumEq += std::abs(v) * 0.25f; // weighted 1/3-oct density
+            out.eqComplexityTotalDb = sumEq;
+            out.eqBudgetScaleApplied = 1.0f;
+            if (sumEq > 16.0f)
+            {
+                out.eqBudgetScaleApplied = std::clamp(16.0f / sumEq, 0.55f, 1.0f);
+                for (float& v : out.aiEq6Db)
+                    v *= out.eqBudgetScaleApplied;
+            }
+        }
 
         // 38b. v23.0 AI LOW-END LOCK (Kick <-> Sub/Bass 30-120 Hz studio balance anchor)
         out.lowEndStatus.clear();
@@ -3383,6 +4419,59 @@ public:
                 out.aiCompAttackMs = std::max(out.aiCompAttackMs, 18.0f);
             out.overSquashGuardTriggered = true;
         }
+
+        // v83.0 Vocal-Air vs Hi-Hat Yield, Abbey-Road Reverb Shaper, Comb Guard, Comp Makeup Lock & Section Arc
+        out.hiHatVocalAirYieldDb = 0.0f;
+        if (self.isActive && (self.role == InstrumentRole::HiHatPerc || self.role == InstrumentRole::CymbalsCrash)
+            && self.bands24[23] > 0.08f
+            && std::any_of(tracks.begin(), tracks.end(), [](const MixTrackSnapshot& t) {
+                return t.isActive && t.role == InstrumentRole::VocalLead && t.rmsDb > -40.0f && t.bands24[23] > 0.06f;
+            }))
+        {
+            out.hiHatVocalAirYieldDb = -std::clamp((self.bands24[23] - 0.06f) * 14.0f, 0.8f, 2.5f);
+        }
+
+        {
+            int activeNonMaster = 0;
+            for (const auto& t : tracks)
+                if (t.isActive && t.role != InstrumentRole::MasterBus)
+                    ++activeNonMaster;
+            const float density01 = std::clamp(static_cast<float>(activeNonMaster - 2) / 8.0f, 0.0f, 1.0f);
+            out.wetReverbHpfHz = 420.0f + 160.0f * density01;
+            out.wetReverbLpfHz = 7200.0f - 2000.0f * density01;
+        }
+
+        out.combGuardBandHz = 0.0f;
+        out.combGuardWidthScale = 1.0f;
+        if (self.isActive && self.role != InstrumentRole::MasterBus
+            && (self.stereoCorrelation < 0.25f || self.band3Corr[1] < 0.20f))
+        {
+            int peakB = 14;
+            float peakV = 0.0f;
+            for (int b = 10; b <= 20; ++b)
+            {
+                if (self.bands24[static_cast<size_t>(b)] > peakV)
+                {
+                    peakV = self.bands24[static_cast<size_t>(b)];
+                    peakB = b;
+                }
+            }
+            out.combGuardBandHz = kBand24CenterHz[static_cast<size_t>(peakB)];
+            const float worstC = std::min(self.stereoCorrelation, self.band3Corr[1]);
+            out.combGuardWidthScale = std::clamp(0.85f - (0.25f - worstC) * 0.8f, 0.45f, 0.92f);
+        }
+
+        out.loudnessLockedCompMakeupDb = 0.0f;
+        if (out.aiCompMix > 0.05f && out.aiCompRatio > 1.05f && self.rmsDb > -55.0f)
+        {
+            const float overThresh = std::max(0.0f, self.rmsDb - out.aiCompThresholdDb);
+            const float estGr = overThresh * (1.0f - 1.0f / out.aiCompRatio) * out.aiCompMix;
+            out.loudnessLockedCompMakeupDb = std::clamp(estGr * 0.72f, 0.0f, 6.0f);
+        }
+
+        out.sectionEnergyArcMatchScale = settings.hasReferenceTarget
+            ? std::clamp(settings.refSectionLiftDb / 3.0f, 0.70f, 1.40f)
+            : 1.0f;
 
         // 39. v18.0 PLAIN-ENGLISH LIVE AI ACTIVITY NARRATOR & v22.0 CLIP WATCHDOG
         out.clippingTrackName.clear();
@@ -3484,8 +4573,7 @@ public:
             {
                 t.userPriority = 1; // Foreground / Hero (loud & clear)
             }
-            else if (basePri <= 4 || t.role == InstrumentRole::SupersawChords ||
-                     t.role == InstrumentRole::BackingVocals || t.role == InstrumentRole::SynthBus ||
+            else if (basePri <= 3 || t.role == InstrumentRole::BackingVocals ||
                      t.role == InstrumentRole::FXBus)
             {
                 t.userPriority = 3; // Background / Support (audible in background, never crowds lead)
@@ -3641,15 +4729,26 @@ public:
             // Exact whole-song gain staging + anti-overlap trim + v52.0 LUFS-I & Crest-Aware Auto-Gain
             if (t.isActive && t.rmsDb > -65.0f)
             {
-                const float priTrimDb = (t.userPriority == 1) ? 1.2f : (t.userPriority == 3 ? -2.5f : 0.0f);
-                const float overlapDuckDb = (masterSettings.antiOverlapGainEnabled && maxHigherOverlap > 0.35f)
-                    ? -std::clamp((maxHigherOverlap - 0.30f) * 3.2f, 0.0f, 2.2f)
+                const float priTrimDb = (t.userPriority == 1) ? 1.0f : (t.userPriority == 3 ? -0.8f : 0.0f);
+                const float trackLvlDb = gainLevelFor(i);
+                const float baseDesiredDb = mixRefDb + rp.targetRelDb;
+                // Do not stack anti-overlap cuts on tracks already quieter than their target level.
+                const float overlapDuckDb = (masterSettings.antiOverlapGainEnabled && maxHigherOverlap > 0.35f
+                                             && trackLvlDb >= baseDesiredDb - 4.0f)
+                    ? -std::clamp((maxHigherOverlap - 0.30f) * 2.4f, 0.0f, 1.5f)
                     : 0.0f;
                 const float crestOffsetDb = (t.dynamicRangePlr > 13.0f) ? 0.8f
                                           : (t.dynamicRangePlr < 6.0f ? -0.8f : 0.0f);
-                const float trackLvlDb = gainLevelFor(i);
-                const float desiredDb = mixRefDb + rp.targetRelDb + priTrimDb + overlapDuckDb + crestOffsetDb;
-                d.assignedGainDb = std::clamp(desiredDb - trackLvlDb, -10.5f, 10.5f);
+                const float desiredDb = baseDesiredDb + priTrimDb + overlapDuckDb + crestOffsetDb;
+                float gainDb = desiredDb - trackLvlDb;
+                if (t.role != InstrumentRole::BackgroundNoise && t.role != InstrumentRole::FoleyAmbience
+                    && t.stereoCorrelation > 0.15f
+                    && trackLvlDb < mixRefDb - 10.5f)
+                {
+                    const float minAudibleGain = std::clamp((mixRefDb - 10.5f) - trackLvlDb, -6.5f, 13.5f);
+                    gainDb = std::max(gainDb, minAudibleGain);
+                }
+                d.assignedGainDb = std::clamp(gainDb, -16.5f, 14.0f);
             }
 
             const bool isLowAnchor  = isDrumAnchorRole(t.role);
@@ -3665,6 +4764,8 @@ public:
             d.unmaskAmount = isLowAnchor ? 25.0f : (maxHigherOverlap > 0.62f ? 78.0f : 55.0f);
             d.sidechainAmount = (hasKick && rp.kickDuckScale > 0.35f) ? std::clamp(62.0f * genreCfg.sidechainBias, 20.0f, 88.0f)
                               : (rp.leadDuckScale > 0.35f ? 42.0f : 0.0f);
+            if (perceptualLevelDb(t) < mixRefDb - 8.0f && t.stereoCorrelation > 0.25f)
+                d.sidechainAmount *= 0.55f;
             d.deHarshAmount = (t.resonanceSeverity > 0.35f) ? 78.0f : (isLowAnchor ? 15.0f : 42.0f);
             d.deEssAmount = isBrightTop ? 65.0f : (isBassFamily ? 0.0f : std::clamp(rp.deEssScale * 55.0f, 0.0f, 55.0f));
             d.ottAmount = 0.0f; // v51.0: Zero OTT auto-squash in AI AutoMix (transparent pro mixing)
@@ -3774,11 +4875,11 @@ public:
 
             // Apply explicit Producer Target Bias (Vocal Forwardness & Low-End Weight)
             if (isLeadOrVox && t.isActive)
-                d.assignedGainDb = std::clamp(d.assignedGainDb + masterSettings.vocalForwardDb, -10.5f, 10.5f);
+                d.assignedGainDb = std::clamp(d.assignedGainDb + masterSettings.vocalForwardDb, -16.5f, 12.0f);
             else if (!isLowAnchor && !isBassFamily && t.userPriority >= 2 && std::abs(masterSettings.vocalForwardDb) > 0.05f && t.isActive)
-                d.assignedGainDb = std::clamp(d.assignedGainDb - masterSettings.vocalForwardDb * 0.35f, -10.5f, 10.5f);
+                d.assignedGainDb = std::clamp(d.assignedGainDb - masterSettings.vocalForwardDb * 0.35f, -16.5f, 12.0f);
             if ((t.role == InstrumentRole::Kick || isBassFamily || t.role == InstrumentRole::BassBus) && t.isActive)
-                d.assignedGainDb = std::clamp(d.assignedGainDb + masterSettings.lowEndWeightDb, -10.5f, 10.5f);
+                d.assignedGainDb = std::clamp(d.assignedGainDb + masterSettings.lowEndWeightDb, -16.5f, 12.0f);
 
             // Clean vs Analog discipline
             if (!analogStyle)
@@ -3856,7 +4957,7 @@ public:
                     const float crestTrimDb = (!isLowAnchor && !isLeadOrVox && t.rmsDb > -20.0f && t.dynamicRangePlr > 0.5f && t.dynamicRangePlr < 6.0f)
                         ? -std::clamp((6.0f - t.dynamicRangePlr) * 0.35f, 0.0f, 1.5f)
                         : 0.0f;
-                    d.assignedGainDb = std::clamp(d.assignedGainDb - fullPostEqShiftDb * 0.65f - lufsSkewDb + crestTrimDb, -10.5f, 10.5f);
+                    d.assignedGainDb = std::clamp(d.assignedGainDb - fullPostEqShiftDb * 0.65f - lufsSkewDb + crestTrimDb, -16.5f, 12.0f);
                 }
             }
             d.assignedCompThreshDb = std::clamp(trackSol.aiCompThresholdDb, -46.0f, -4.0f);
@@ -4169,8 +5270,8 @@ public:
                         const float skewTrimDb = std::clamp((std::abs(lrSkew) - 0.12f) * 1.8f, 0.0f, 0.85f);
                         for (auto& d : directives)
                         {
-                            if (d.assignedPan * heavySign > 0.18f && d.assignedPriority >= 2)
-                                d.assignedGainDb = std::clamp(d.assignedGainDb - skewTrimDb, -10.5f, 10.5f);
+                            if (d.assignedPan * heavySign > 0.18f && d.assignedPriority >= 2 && d.assignedGainDb > -5.5f)
+                                d.assignedGainDb = std::clamp(d.assignedGainDb - skewTrimDb, -16.5f, 12.0f);
                         }
                     }
                 }
@@ -4217,9 +5318,11 @@ public:
                             {
                                 const auto sg = getRoleProfile(songTracks[dirToSongIdx[di]].role).stemGroup;
                                 if (sg == StemGroup::Vocals)
-                                    directives[di].assignedGainDb = std::clamp(directives[di].assignedGainDb + 0.45f, -10.5f, 10.5f);
-                                else if ((sg == StemGroup::Synths || sg == StemGroup::FX) && directives[di].assignedPriority >= 2)
-                                    directives[di].assignedGainDb = std::clamp(directives[di].assignedGainDb - 0.35f, -10.5f, 10.5f);
+                                    directives[di].assignedGainDb = std::clamp(directives[di].assignedGainDb + 0.45f, -16.5f, 12.0f);
+                                else if ((sg == StemGroup::Synths || sg == StemGroup::FX)
+                                         && directives[di].assignedPriority >= 2
+                                         && directives[di].assignedGainDb > -5.5f)
+                                    directives[di].assignedGainDb = std::clamp(directives[di].assignedGainDb - 0.35f, -16.5f, 12.0f);
                             }
                         }
                     }
@@ -4231,9 +5334,31 @@ public:
                             for (size_t di = 0; di < directives.size(); ++di)
                             {
                                 const auto sg = getRoleProfile(songTracks[dirToSongIdx[di]].role).stemGroup;
-                                if ((sg == StemGroup::Synths || sg == StemGroup::FX) && directives[di].assignedPriority >= 2)
-                                    directives[di].assignedGainDb = std::clamp(directives[di].assignedGainDb - 0.40f, -10.5f, 10.5f);
+                                if ((sg == StemGroup::Synths || sg == StemGroup::FX)
+                                    && directives[di].assignedPriority >= 2
+                                    && directives[di].assignedGainDb > -5.5f)
+                                    directives[di].assignedGainDb = std::clamp(directives[di].assignedGainDb - 0.40f, -16.5f, 12.0f);
                             }
+                        }
+                    }
+                    if (masterSettings.hasRefStemBalance)
+                    {
+                        const double pInstr = std::max(1.0e-6, static_cast<double>(stemPow[0] + stemPow[1] + stemPow[2] + stemPow[4]));
+                        if (stemPow[3] > 1e-6f)
+                        {
+                            const float curVoxDb = static_cast<float>(10.0 * std::log10(static_cast<double>(stemPow[3]) / pInstr));
+                            const float voxNudge = std::clamp((masterSettings.refVocalVsInstrDb - curVoxDb) * 0.30f, -0.8f, 0.8f);
+                            for (size_t di = 0; di < directives.size(); ++di)
+                                if (getRoleProfile(songTracks[dirToSongIdx[di]].role).stemGroup == StemGroup::Vocals)
+                                    directives[di].assignedGainDb = std::clamp(directives[di].assignedGainDb + voxNudge, -16.5f, 14.0f);
+                        }
+                        if (stemPow[0] > 1e-6f && stemPow[1] > 1e-6f)
+                        {
+                            const float curBassDb = 10.0f * std::log10(stemPow[1] / stemPow[0]);
+                            const float bassNudge = std::clamp((masterSettings.refBassVsDrumsDb - curBassDb) * 0.25f, -0.6f, 0.6f);
+                            for (size_t di = 0; di < directives.size(); ++di)
+                                if (getRoleProfile(songTracks[dirToSongIdx[di]].role).stemGroup == StemGroup::Bass)
+                                    directives[di].assignedGainDb = std::clamp(directives[di].assignedGainDb + bassNudge, -16.5f, 14.0f);
                         }
                     }
                 }
@@ -4341,6 +5466,136 @@ public:
             }
         }
 
+        // 4e. Joint Constrained Coordinate-Descent Refinement (L/R balance + mid-band pan separation)
+        if (directives.size() >= 3)
+        {
+            std::vector<float> baseGain(directives.size(), 0.0f);
+            std::vector<float> basePan(directives.size(), 0.0f);
+            for (size_t di = 0; di < directives.size(); ++di)
+            {
+                baseGain[di] = directives[di].assignedGainDb;
+                basePan[di] = directives[di].assignedPan;
+            }
+
+            constexpr int kCoordIters = 6;
+            for (int iter = 0; iter < kCoordIters; ++iter)
+            {
+                float sumL = 0.0f, sumR = 0.0f;
+                float sumHiL = 0.0f, sumHiR = 0.0f;
+                float sumMidL = 0.0f, sumMidR = 0.0f;
+                for (size_t di = 0; di < directives.size(); ++di)
+                {
+                    const auto& t = songTracks[dirToSongIdx[di]];
+                    if (!t.isActive || t.rmsDb <= -52.0f)
+                        continue;
+                    const float gLin = std::pow(10.0f, std::clamp(directives[di].assignedGainDb, -12.0f, 12.0f) / 20.0f);
+                    const float p = t.rmsLinear * t.rmsLinear * gLin * gLin * avgCoOccPerDir[di];
+                    const float ang = (std::clamp(directives[di].assignedPan, -1.0f, 1.0f) + 1.0f) * 0.5f * 1.5707963f;
+                    const float pL = p * std::cos(ang) * std::cos(ang);
+                    const float pR = p * std::sin(ang) * std::sin(ang);
+                    const float hiF = t.bandEnergies[5] + t.bandEnergies[6] + t.bandEnergies[7];
+                    const float midF = t.bandEnergies[2] + t.bandEnergies[3] + t.bandEnergies[4];
+                    sumL += pL;     sumR += pR;
+                    sumHiL += pL * hiF;   sumHiR += pR * hiF;
+                    sumMidL += pL * midF; sumMidR += pR * midF;
+                }
+                const float totLR = sumL + sumR;
+                const float lrSkew = (totLR > 1e-6f) ? ((sumR - sumL) / totLR) : 0.0f;
+                const float totHi = sumHiL + sumHiR;
+                const float hiSkew = (totHi > 1e-6f) ? ((sumHiR - sumHiL) / totHi) : 0.0f;
+                const float totMid = sumMidL + sumMidR;
+                const float midSkew = (totMid > 1e-6f) ? ((sumMidR - sumMidL) / totMid) : 0.0f;
+
+                for (size_t di = 0; di < directives.size(); ++di)
+                {
+                    const auto& t = songTracks[dirToSongIdx[di]];
+                    auto& d = directives[di];
+                    if (!t.isActive || isDrumAnchorRole(t.role) || isBassFamilyRole(t.role)
+                        || isLeadFocusRole(t.role) || isGroupBusRole(t.role))
+                        continue;
+
+                    const float maxPan = effectiveMaxPanForTrack(t, masterSettings.spread);
+                    float panGrad = 0.0f;
+                    for (size_t dj = 0; dj < directives.size(); ++dj)
+                    {
+                        if (di == dj) continue;
+                        const auto& tj = songTracks[dirToSongIdx[dj]];
+                        if (!tj.isActive || isDrumAnchorRole(tj.role) || isBassFamilyRole(tj.role))
+                            continue;
+                        const float diff = d.assignedPan - directives[dj].assignedPan;
+                        if (std::abs(diff) < 0.28f)
+                        {
+                            const float sign = (diff >= 0.0f) ? 1.0f : -1.0f;
+                            panGrad += sign * (0.28f - std::abs(diff)) * 0.22f;
+                        }
+                    }
+                    const float selfHiF = t.bandEnergies[5] + t.bandEnergies[6] + t.bandEnergies[7];
+                    const float selfMidF = t.bandEnergies[2] + t.bandEnergies[3] + t.bandEnergies[4];
+                    const float specSkewWeight = (t.stereoCorrelation > 0.15f) ? 1.0f : 0.0f;
+                    panGrad -= 0.35f * (d.assignedPan - basePan[di]);
+                    panGrad -= 0.12f * lrSkew
+                             + specSkewWeight * (0.06f * hiSkew * selfHiF + 0.04f * midSkew * selfMidF);
+                    d.assignedPan = std::clamp(d.assignedPan + 0.35f * panGrad, -maxPan, maxPan);
+
+                    const float gainPull = -0.35f * (d.assignedGainDb - baseGain[di])
+                                         - 0.25f * lrSkew * d.assignedPan;
+                    d.assignedGainDb = std::clamp(d.assignedGainDb + 0.35f * gainPull, -16.5f, 12.0f);
+                }
+            }
+        }
+
+        // 4f. Per-role personal mix taste nudges & section-aware Breakdown reference EQ trims
+        for (size_t di = 0; di < directives.size(); ++di)
+        {
+            auto& d = directives[di];
+            const auto& t = songTracks[dirToSongIdx[di]];
+            const size_t rIdx = static_cast<size_t>(std::clamp(static_cast<int>(t.role), 0, static_cast<int>(InstrumentRole::Count) - 1));
+            const auto& rn = masterSettings.tasteRoleNudges[rIdx];
+            if (rn.observationCount >= 2)
+            {
+                d.assignedGainDb = std::clamp(d.assignedGainDb + rn.gainDb, -10.5f, 10.5f);
+                d.widthAmount = std::clamp(d.widthAmount * rn.widthScale, 0.0f, 100.0f);
+                d.assignedEq6Db[5] = std::clamp(d.assignedEq6Db[5] + rn.brightnessDb, -6.0f, 6.0f);
+            }
+
+            if (masterSettings.hasReferenceTarget && masterSettings.hasBreakdownReference)
+            {
+                static constexpr std::array<int, 6> kBand24Idx = { 4, 10, 14, 17, 20, 22 };
+                for (size_t eqi = 0; eqi < 6; ++eqi)
+                {
+                    const size_t b24 = static_cast<size_t>(kBand24Idx[eqi]);
+                    const float dropE = std::max(1e-5f, masterSettings.refBands24[b24]);
+                    const float brkE = std::max(1e-5f, masterSettings.refBreakdownBands24[b24]);
+                    const float deltaDb = 10.0f * std::log10(brkE / dropE);
+                    const float secTrim = std::clamp(0.30f * masterSettings.refMatchAmount * deltaDb, -1.5f, 1.5f);
+                    d.sectionEq6TrimDb[1][eqi] = std::clamp(d.sectionEq6TrimDb[1][eqi] + secTrim, -4.0f, 4.0f);
+                }
+            }
+        }
+
+        // 4g. Optional ONNX Multi-Track Mix Regressor refinement
+        if (masterSettings.mixRegressor != nullptr && masterSettings.mixRegressor->isModelLoaded() && !directives.empty())
+        {
+            const auto mixCtx = buildMixContextFeatures(songTracks);
+            for (size_t di = 0; di < directives.size(); ++di)
+            {
+                auto& d = directives[di];
+                const auto& t = songTracks[dirToSongIdx[di]];
+                if (!t.isActive || isDrumAnchorRole(t.role) || isBassFamilyRole(t.role) || isGroupBusRole(t.role))
+                    continue;
+                const auto tf = snapshotToAudioFeatures(t);
+                const auto pred = masterSettings.mixRegressor->predict(tf, mixCtx);
+                if (pred.valid)
+                {
+                    d.assignedGainDb = std::clamp(d.assignedGainDb + 0.45f * pred.gainDeltaDb, -10.5f, 10.5f);
+                    const float maxPan = effectiveMaxPanForTrack(t, masterSettings.spread);
+                    d.assignedPan = std::clamp(d.assignedPan + 0.45f * pred.panDelta, -maxPan, maxPan);
+                    for (size_t eqi = 0; eqi < 6; ++eqi)
+                        d.assignedEq6Db[eqi] = std::clamp(d.assignedEq6Db[eqi] + 0.45f * pred.eq6DeltaDb[eqi], -6.0f, 6.0f);
+                }
+            }
+        }
+
         for (size_t di = 0; di < directives.size(); ++di)
         {
             auto& directive = directives[di];
@@ -4370,7 +5625,17 @@ public:
                 if (directive.assignedHpfHz > 24.0f)
                     directive.assignedHpfHz = 24.0f + strength * (directive.assignedHpfHz - 24.0f);
             }
-            limitAutoMixGainForPeak(directive, track);
+            if (masterSettings.allowFloatStemHeadroom
+                && std::isfinite(track.rmsDb) && track.rmsDb < -18.0f && track.dynamicRangePlr > 10.0f
+                && track.stereoCorrelation > 0.25f
+                && std::isfinite(track.maxTruePeakDbTp) && track.maxTruePeakDbTp > -70.0f)
+            {
+                directive.assignedGainDb = std::min(directive.assignedGainDb, 6.0f - track.maxTruePeakDbTp);
+            }
+            else
+            {
+                limitAutoMixGainForPeak(directive, track);
+            }
         }
         return directives;
     }
@@ -4550,7 +5815,101 @@ private:
                                      SolverOutput& out)
     {
         out.mixDoctorAlerts.clear();
+        out.mixDoctorFixes.clear();
+        out.pairwiseClashes.clear();
+        out.duplicateStems.clear();
+        out.lowConfidenceRoles.clear();
         int health = 100;
+
+        // 0-role. v81.0 Low-Confidence Role Guard & 1-Click Candidate Switcher
+        for (const auto& t : tracks)
+        {
+            if (t.isActive && t.role != InstrumentRole::MasterBus && t.roleConfidence > 0.0f && t.roleConfidence < 0.55f)
+            {
+                const InstrumentRole alt = (t.role == InstrumentRole::DrumLoop) ? InstrumentRole::Percussion
+                                         : (isBassFamilyRole(t.role) ? InstrumentRole::LeadSynth : InstrumentRole::PluckArp);
+                out.lowConfidenceRoles.push_back({ t.trackName, t.instanceId, t.role, alt, t.roleConfidence });
+                out.mixDoctorAlerts.push_back("Low role confidence (" + std::to_string(static_cast<int>(t.roleConfidence * 100.0f))
+                                              + "%) on " + t.trackName + " — verify role");
+            }
+        }
+
+        // 0a. v75.0 Duplicate-Stem & Unintended Double-Trigger Detector
+        for (size_t i = 0; i < tracks.size(); ++i)
+        {
+            const auto& a = tracks[i];
+            if (!a.isActive || a.role == InstrumentRole::MasterBus || a.rmsDb < -50.0f)
+                continue;
+            for (size_t j = i + 1; j < tracks.size(); ++j)
+            {
+                const auto& b = tracks[j];
+                if (!b.isActive || b.role != a.role || b.rmsDb < -50.0f)
+                    continue;
+                if (std::abs(a.rmsDb - b.rmsDb) > 1.5f)
+                    continue;
+                double dot = 0.0, normA = 0.0, normB = 0.0;
+                for (int band = 0; band < kNumBands24; ++band)
+                {
+                    const double va = a.bands24[static_cast<size_t>(band)];
+                    const double vb = b.bands24[static_cast<size_t>(band)];
+                    dot += va * vb;
+                    normA += va * va;
+                    normB += vb * vb;
+                }
+                const double denom = std::sqrt(normA * normB);
+                if (denom > 1.0e-8)
+                {
+                    const float cosSim = static_cast<float>(dot / denom);
+                    if (cosSim > 0.985f)
+                    {
+                        out.duplicateStems.push_back({ a.trackName, b.trackName, a.instanceId, b.instanceId, cosSim });
+                        out.mixDoctorAlerts.push_back("Possible duplicate stem: " + a.trackName + " & " + b.trackName);
+                    }
+                }
+            }
+        }
+
+        // 0. v72.0 Pairwise 24-Band Masking Matrix (top clashing track pairs for Heatmap & Solo Clash)
+        for (size_t i = 0; i < tracks.size(); ++i)
+        {
+            const auto& a = tracks[i];
+            if (!a.isActive || a.role == InstrumentRole::MasterBus || a.rmsDb < -55.0f)
+                continue;
+            for (size_t j = i + 1; j < tracks.size(); ++j)
+            {
+                const auto& b = tracks[j];
+                if (!b.isActive || b.role == InstrumentRole::MasterBus || b.rmsDb < -55.0f)
+                    continue;
+
+                float peakOverlap = 0.0f;
+                int peakBand = 12;
+                float totalOverlap = 0.0f;
+                for (int band = 4; band <= 22; ++band)
+                {
+                    const float eA = a.bands24[static_cast<size_t>(band)];
+                    const float eB = b.bands24[static_cast<size_t>(band)];
+                    const float ov = std::min(eA, eB);
+                    totalOverlap += ov;
+                    if (ov > peakOverlap)
+                    {
+                        peakOverlap = ov;
+                        peakBand = band;
+                    }
+                }
+                const float sev = std::clamp(totalOverlap * 1.45f + peakOverlap * 2.2f, 0.0f, 1.0f);
+                if (sev > 0.24f)
+                {
+                    out.pairwiseClashes.push_back({
+                        a.trackName, b.trackName, a.instanceId, b.instanceId,
+                        kBand24CenterHz[static_cast<size_t>(peakBand)], sev
+                    });
+                }
+            }
+        }
+        std::sort(out.pairwiseClashes.begin(), out.pairwiseClashes.end(),
+                  [](const PairwiseClash& x, const PairwiseClash& y) { return x.severity > y.severity; });
+        if (out.pairwiseClashes.size() > 6)
+            out.pairwiseClashes.resize(6);
 
         // 1. Check out-of-phase tracks (broadband + 3-band low/mid <2kHz correlation!)
         for (const auto& t : tracks)
@@ -4560,6 +5919,7 @@ private:
                 if (!settings.phaseGuardEnabled)
                 {
                     out.mixDoctorAlerts.push_back("Stereo clash on " + t.trackName + " — click Fix My Mix");
+                    out.mixDoctorFixes.push_back({ "Stereo clash", t.trackName, t.instanceId, 1, 1.0f });
                     health -= 22;
                 }
                 else
@@ -4580,6 +5940,7 @@ private:
                 if (settings.deHarshAmount < 0.55f)
                 {
                     out.mixDoctorAlerts.push_back("Harsh tone (" + std::to_string(hz) + " Hz) on " + t.trackName + " — click Fix My Mix");
+                    out.mixDoctorFixes.push_back({ "Harsh resonance", t.trackName, t.instanceId, 2, static_cast<float>(hz) });
                     health -= 16;
                 }
                 else
@@ -4596,6 +5957,7 @@ private:
         {
             const int pct = static_cast<int>(std::round(std::abs(out.mixLRBalance) * 100.0f));
             out.mixDoctorAlerts.push_back(std::string("Mix leans ") + (out.mixLRBalance < 0.0f ? "Left (" : "Right (") + std::to_string(pct) + "%) — click Fix My Mix");
+            out.mixDoctorFixes.push_back({ "L/R imbalance", "Mix Stage", 0ULL, 3, -out.mixLRBalance });
             health -= 18;
         }
 
@@ -4660,6 +6022,238 @@ private:
 
         if (out.mixDoctorAlerts.empty())
             out.mixDoctorAlerts.push_back("Studio mix healthy — balanced & radio-ready");
+    }
+
+    // v73.0 One-Click MixDoctorFixAction -> SharedTrackDirective executor + Solo-Clash helper
+public:
+    static std::vector<SharedTrackDirective> buildDirectivesFromMixDoctorFixes(
+        const std::vector<MixTrackSnapshot>& tracks,
+        const std::vector<MixDoctorFixAction>& fixes)
+    {
+        std::vector<SharedTrackDirective> directives;
+        for (const auto& fix : fixes)
+        {
+            if (fix.targetInstanceId == 0)
+                continue;
+            SharedTrackDirective d;
+            d.valid = 1;
+            d.targetInstanceId = fix.targetInstanceId;
+            for (const auto& t : tracks)
+            {
+                if (t.instanceId == fix.targetInstanceId)
+                {
+                    d.assignedRole = static_cast<int32_t>(t.role);
+                    d.assignedPan = t.currentPan;
+                    d.widthAmount = std::clamp(t.currentWidth * 50.0f, 0.0f, 100.0f);
+                    d.assignedGainDb = t.autoGainDb;
+                    break;
+                }
+            }
+            if (fix.fixKind == 1) // PhaseGuard / Stereo clash -> tighten width toward mono-safe
+            {
+                d.widthAmount = std::min(d.widthAmount, 35.0f);
+                d.assignedPhaseInvert = 1;
+            }
+            else if (fix.fixKind == 2) // Harsh resonance -> trigger EQ-only surgical polish
+            {
+                d.eqOnly = 1;
+            }
+            else if (fix.fixKind == 5) // MonoBass
+            {
+                d.widthAmount = 0.0f;
+            }
+            directives.push_back(d);
+        }
+        return directives;
+    }
+
+    static std::array<uint64_t, 2> getSoloClashInstanceIds(const PairwiseClash& clash) noexcept
+    {
+        return { clash.idA, clash.idB };
+    }
+
+    struct MaskingOverlaySummary
+    {
+        std::string topMaskerName;
+        float peakCarveHz = 1000.0f;
+        float peakCarveDb = 0.0f;
+        std::array<float, kNumBands24> bandCarves24 {};
+    };
+
+    // v74.0 Builds a UI-ready 24-band masking overlay summary from the solver's carve profile & pairwise clashes
+    static MaskingOverlaySummary buildMaskingOverlaySummary(const std::vector<MixTrackSnapshot>& tracks,
+                                                            const SolverOutput& sol)
+    {
+        MaskingOverlaySummary ov;
+        ov.bandCarves24 = sol.unmask24Db;
+        float worstDip = 0.0f;
+        int worstBand = 12;
+        for (int b = 0; b < kNumBands24; ++b)
+        {
+            if (sol.unmask24Db[static_cast<size_t>(b)] < worstDip)
+            {
+                worstDip = sol.unmask24Db[static_cast<size_t>(b)];
+                worstBand = b;
+            }
+        }
+        ov.peakCarveDb = worstDip;
+        ov.peakCarveHz = kBand24CenterHz[static_cast<size_t>(worstBand)];
+        if (!sol.pairwiseClashes.empty())
+            ov.topMaskerName = sol.pairwiseClashes[0].trackA + " vs " + sol.pairwiseClashes[0].trackB;
+        else
+        {
+            for (const auto& t : tracks)
+            {
+                if (t.isActive && t.userPriority == 1 && !t.trackName.empty())
+                {
+                    ov.topMaskerName = t.trackName;
+                    break;
+                }
+            }
+        }
+        return ov;
+    }
+
+    struct GenreFitScore
+    {
+        int score0to100 = 100;
+        std::vector<std::string> recommendations;
+    };
+
+    // v75.0 Reference-Free Genre Target Curve Scorer
+    static GenreFitScore scoreMixAgainstGenre(const std::vector<MixTrackSnapshot>& tracks,
+                                              GenreProfile genre)
+    {
+        GenreFitScore res;
+        const auto ctx = buildMixContextFeatures(tracks);
+        const float subShare = ctx.bandEnergies[0] + ctx.bandEnergies[1];
+        const float midShare = ctx.bandEnergies[3] + ctx.bandEnergies[4];
+        const float airShare = ctx.bandEnergies[6] + ctx.bandEnergies[7];
+
+        float targetSub = 0.28f, targetMid = 0.30f, targetAir = 0.14f;
+        if (genre == GenreProfile::TechnoHouse || genre == GenreProfile::HipHop808Drill)
+        {
+            targetSub = 0.34f; targetMid = 0.26f; targetAir = 0.14f;
+        }
+        else if (genre == GenreProfile::RockIndieLive || genre == GenreProfile::CinematicOrchestral)
+        {
+            targetSub = 0.18f; targetMid = 0.36f; targetAir = 0.12f;
+        }
+
+        int penalty = 0;
+        if (subShare < targetSub - 0.08f)
+        {
+            penalty += 15;
+            res.recommendations.push_back("Sub-bass weight is below genre target; boost 40-90 Hz anchor.");
+        }
+        else if (subShare > targetSub + 0.12f)
+        {
+            penalty += 15;
+            res.recommendations.push_back("Sub-bass exceeds genre target; tighten <100 Hz.");
+        }
+        if (midShare > targetMid + 0.12f)
+        {
+            penalty += 12;
+            res.recommendations.push_back("Midrange density is crowded; increase unmasking.");
+        }
+        if (airShare < targetAir - 0.06f)
+        {
+            penalty += 10;
+            res.recommendations.push_back("High-frequency air is recessed; add gentle >10 kHz sheen.");
+        }
+        res.score0to100 = std::clamp(100 - penalty, 10, 100);
+        if (res.recommendations.empty())
+            res.recommendations.push_back("Spectral balance fits the selected genre target.");
+        return res;
+    }
+
+    struct GenrePreviewDelta
+    {
+        GenreProfile targetGenre = GenreProfile::TechnoHouse;
+        float subWeightDeltaDb = 0.0f;
+        float vocalForwardDeltaDb = 0.0f;
+        float sidechainDelta = 0.0f;
+        std::string summary;
+    };
+
+    // v77.0 1-Click Genre-Switch Preview without mutating active session settings
+    static GenrePreviewDelta previewGenreSwitch(const std::vector<MixTrackSnapshot>& tracks,
+                                                  GenreProfile fromGenre,
+                                                  GenreProfile toGenre)
+    {
+        GenrePreviewDelta delta;
+        delta.targetGenre = toGenre;
+        const auto& fromCfg = getGenreSettings(fromGenre);
+        const auto& toCfg = getGenreSettings(toGenre);
+        delta.sidechainDelta = toCfg.sidechainBias - fromCfg.sidechainBias;
+        const bool isSubHeavyTo = (toGenre == GenreProfile::TechnoHouse || toGenre == GenreProfile::HipHop808Drill || toGenre == GenreProfile::DnBDubstepTrap);
+        const bool isSubHeavyFrom = (fromGenre == GenreProfile::TechnoHouse || fromGenre == GenreProfile::HipHop808Drill || fromGenre == GenreProfile::DnBDubstepTrap);
+        delta.subWeightDeltaDb = (isSubHeavyTo ? 1.5f : -1.0f) - (isSubHeavyFrom ? 1.5f : -1.0f);
+        const bool isVocalTo = (toGenre == GenreProfile::PopRnBVocal);
+        const bool isVocalFrom = (fromGenre == GenreProfile::PopRnBVocal);
+        delta.vocalForwardDeltaDb = (isVocalTo ? 1.8f : 0.0f) - (isVocalFrom ? 1.8f : 0.0f);
+        (void) tracks;
+        delta.summary = std::string("Preview ") + toCfg.name + ": Sub " + (delta.subWeightDeltaDb >= 0.0f ? "+" : "")
+                      + std::to_string(static_cast<int>(std::round(delta.subWeightDeltaDb * 10.0f)) / 10)
+                      + " dB, Vocal " + (delta.vocalForwardDeltaDb >= 0.0f ? "+" : "")
+                      + std::to_string(static_cast<int>(std::round(delta.vocalForwardDeltaDb * 10.0f)) / 10) + " dB";
+        return delta;
+    }
+
+    struct StemGroupMuteMask
+    {
+        std::vector<uint64_t> soloInstanceIds;
+        std::vector<uint64_t> muteInstanceIds;
+    };
+
+    // v79.0 1-Click Stem-Family Solo/Mute Group Controller
+    static StemGroupMuteMask buildStemGroupSoloPlan(const std::vector<MixTrackSnapshot>& tracks,
+                                                    StemGroup targetGroup)
+    {
+        StemGroupMuteMask mask;
+        for (const auto& t : tracks)
+        {
+            if (!t.isActive || t.role == InstrumentRole::MasterBus || t.instanceId == 0)
+                continue;
+            if (getRoleProfile(t.role).stemGroup == targetGroup)
+                mask.soloInstanceIds.push_back(t.instanceId);
+            else
+                mask.muteInstanceIds.push_back(t.instanceId);
+        }
+        return mask;
+    }
+
+    struct MixIntentMorphProfile
+    {
+        float punchDelta = 0.0f;
+        float warmthDelta = 0.0f;
+        float deHarshDelta = 0.0f;
+        float widthDelta = 0.0f;
+    };
+
+    // v82.0 Continuous Mix-Intent Morphing (0=Off, 1=MoreEnergy, 2=Warmer, 3=Cleaner, 4=Wider, 5=RadioReady)
+    static MixIntentMorphProfile interpolateMixIntents(int intentA, int intentB, float blend01) noexcept
+    {
+        auto forIntent = [](int id) noexcept -> MixIntentMorphProfile {
+            switch (id)
+            {
+                case 1:  return { 0.25f, 0.0f,  0.0f,  0.05f }; // MoreEnergy
+                case 2:  return { 0.0f,  0.25f, 0.10f, 0.0f  }; // Warmer
+                case 3:  return { 0.0f,  0.0f,  0.25f, 0.0f  }; // Cleaner
+                case 4:  return { 0.0f,  0.0f,  0.0f,  0.25f }; // Wider
+                case 5:  return { 0.18f, 0.10f, 0.18f, 0.12f }; // RadioReady
+                default: return {};
+            }
+        };
+        const auto a = forIntent(intentA);
+        const auto b = forIntent(intentB);
+        const float t = std::clamp(blend01, 0.0f, 1.0f);
+        return {
+            a.punchDelta + t * (b.punchDelta - a.punchDelta),
+            a.warmthDelta + t * (b.warmthDelta - a.warmthDelta),
+            a.deHarshDelta + t * (b.deHarshDelta - a.deHarshDelta),
+            a.widthDelta + t * (b.widthDelta - a.widthDelta)
+        };
     }
 };
 

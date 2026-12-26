@@ -129,4 +129,193 @@ inline void applySectionAutomation(SharedTrackDirective& d,
     d.sectionTailScale[2] = 0.80f;
 }
 
+struct TemporalSectionFrame
+{
+    float rmsDb = -60.0f;
+    float lowBandShare = 0.0f;    // Sub + Bass energy share [0..1]
+    float highBandShare = 0.0f;   // Presence + Brilliance + Air share [0..1]
+    float transientDensity = 0.0f;// [0..1]
+};
+
+// Multi-cue temporal section classifier with hysteresis for acoustic, live, and electronic tracks.
+// Scores Drop vs Breakdown vs Buildup over a recent frame window rather than relying on a single frame.
+inline MixSection classifySectionWithTemporalContext(const TemporalSectionFrame* frames,
+                                                     int numFrames,
+                                                     float songAvgRmsDb,
+                                                     MixSection previousSection = MixSection::Idle) noexcept
+{
+    if (frames == nullptr || numFrames <= 0)
+        return MixSection::Idle;
+
+    double meanRmsDb = 0.0, meanLow = 0.0, meanHigh = 0.0, meanTran = 0.0;
+    for (int i = 0; i < numFrames; ++i)
+    {
+        meanRmsDb += std::clamp(frames[i].rmsDb, -70.0f, 0.0f);
+        meanLow += std::clamp(frames[i].lowBandShare, 0.0f, 1.0f);
+        meanHigh += std::clamp(frames[i].highBandShare, 0.0f, 1.0f);
+        meanTran += std::clamp(frames[i].transientDensity, 0.0f, 1.0f);
+    }
+    const double inv = 1.0 / static_cast<double>(numFrames);
+    meanRmsDb *= inv;
+    meanLow *= inv;
+    meanHigh *= inv;
+    meanTran *= inv;
+
+    if (meanRmsDb < -56.0)
+        return MixSection::Idle;
+
+    // Temporal energy & brightness slope across the window (second half minus first half)
+    double rmsSlopeDb = 0.0, highSlope = 0.0;
+    if (numFrames >= 4)
+    {
+        const int half = numFrames / 2;
+        double r1 = 0.0, r2 = 0.0, h1 = 0.0, h2 = 0.0;
+        for (int i = 0; i < half; ++i)
+        {
+            r1 += frames[i].rmsDb;
+            h1 += frames[i].highBandShare;
+        }
+        for (int i = half; i < numFrames; ++i)
+        {
+            r2 += frames[i].rmsDb;
+            h2 += frames[i].highBandShare;
+        }
+        rmsSlopeDb = (r2 / std::max(1, numFrames - half)) - (r1 / half);
+        highSlope = (h2 / std::max(1, numFrames - half)) - (h1 / half);
+    }
+
+    const double rmsRelDb = meanRmsDb - static_cast<double>(std::clamp(songAvgRmsDb, -60.0f, 0.0f));
+    double dropScore = 0.35 * std::clamp((rmsRelDb + 2.0) / 6.0, 0.0, 1.0)
+                     + 0.35 * std::clamp(meanLow / 0.45, 0.0, 1.0)
+                     + 0.30 * std::clamp(meanTran / 0.65, 0.0, 1.0);
+    double brkScore  = 0.45 * std::clamp((-rmsRelDb) / 8.0, 0.0, 1.0)
+                     + 0.35 * std::clamp((0.30 - meanLow) / 0.30, 0.0, 1.0)
+                     + 0.20 * std::clamp((0.40 - meanTran) / 0.40, 0.0, 1.0);
+    double bldScore  = 0.45 * std::clamp(rmsSlopeDb / 4.5, 0.0, 1.0)
+                     + 0.30 * std::clamp(highSlope / 0.15, 0.0, 1.0)
+                     + 0.25 * std::clamp(meanHigh / 0.45, 0.0, 1.0);
+
+    // Hysteresis bonus to avoid rapid flicker at section boundaries
+    constexpr double kHysteresis = 0.08;
+    if (previousSection == MixSection::Drop) dropScore += kHysteresis;
+    else if (previousSection == MixSection::Breakdown) brkScore += kHysteresis;
+    else if (previousSection == MixSection::Buildup) bldScore += kHysteresis;
+
+    if (bldScore >= dropScore && bldScore >= brkScore && bldScore > 0.32)
+        return MixSection::Buildup;
+    if (dropScore >= brkScore)
+        return MixSection::Drop;
+    return MixSection::Breakdown;
+}
+
+struct MacroAutomationResult
+{
+    float gainDb = 0.0f;      // [-24..+1.0 dB] Musical macro gain trim
+    float fadeScale01 = 1.0f; // [0..1] Exponential outro fade multiplier
+};
+
+// Computes musical macro automation: Drop impact swell (+0.6 dB), Breakdown/Bridge pullback (-0.9 dB),
+// and smooth exponential end-of-song fade-out when songProgress01 > 0.92.
+inline MacroAutomationResult computeMusicalMacroGainDb(MixSection section,
+                                                       float songProgress01,
+                                                       bool isOutroFade = false) noexcept
+{
+    MacroAutomationResult res;
+    const float p = std::isfinite(songProgress01) ? std::clamp(songProgress01, 0.0f, 1.0f) : 0.5f;
+    if (section == MixSection::Drop)
+        res.gainDb = 0.6f;
+    else if (section == MixSection::Breakdown)
+        res.gainDb = -0.9f;
+    else if (section == MixSection::Buildup)
+        res.gainDb = -0.35f + 0.35f * p;
+
+    if (isOutroFade && p > 0.92f)
+    {
+        const float u = std::clamp((p - 0.92f) / 0.08f, 0.0f, 1.0f);
+        res.fadeScale01 = std::pow(1.0f - u, 2.2f);
+        res.gainDb += 20.0f * std::log10(std::max(1.0e-4f, res.fadeScale01));
+    }
+    return res;
+}
+
+struct SectionContrastEq
+{
+    float subShelfDb = 0.0f;
+    float airShelfDb = 0.0f;
+};
+
+// Applies subtle Breakdown/Buildup bandwidth pullback so Drop beat 1 hits with maximum bloom.
+inline SectionContrastEq computeSectionContrastEq(MixSection section) noexcept
+{
+    SectionContrastEq eq;
+    if (section == MixSection::Breakdown)
+    {
+        eq.subShelfDb = -1.0f;
+        eq.airShelfDb = -1.0f;
+    }
+    else if (section == MixSection::Buildup)
+    {
+        eq.subShelfDb = -0.6f;
+        eq.airShelfDb = -0.4f;
+    }
+    else if (section == MixSection::Drop)
+    {
+        eq.subShelfDb = 0.5f;
+        eq.airShelfDb = 0.5f;
+    }
+    return eq;
+}
+
+// Progressively narrows stereo width across Buildup bars (1.0 -> 0.78) and snaps back to 1.0 on Drop.
+inline float computeBuildupWidthCollapseScale(MixSection section, float buildupProgress01) noexcept
+{
+    if (section != MixSection::Buildup)
+        return 1.0f;
+    const float p = std::isfinite(buildupProgress01) ? std::clamp(buildupProgress01, 0.0f, 1.0f) : 0.5f;
+    return std::clamp(1.0f - 0.22f * p, 0.78f, 1.0f);
+}
+
+struct SectionProblemSpotRefinement
+{
+    float extraMudDipDb = 0.0f;    // [-2.5..0.0 dB]
+    float extraDeHarshDb = 0.0f;   // [-2.5..0.0 dB]
+    float widthCapScale = 1.0f;    // [0.75..1.0]
+};
+
+// Converts recurring logged problem-spot issues for a given MixSection into bounded
+// section-aware EQ and stereo-width refinements.
+template <typename IssueRange>
+inline SectionProblemSpotRefinement refineSectionTargetsFromProblemSpots(MixSection section,
+                                                                         const IssueRange& issues) noexcept
+{
+    SectionProblemSpotRefinement out;
+    int harshHits = 0;
+    int mudHits = 0;
+    int phaseHits = 0;
+    const auto hasSub = [](const auto& text, const char* needle) noexcept -> bool {
+        if constexpr (requires { text.find(needle); })
+            return text.find(needle) != std::remove_cvref_t<decltype(text)>::npos;
+        else
+            return text.contains(needle);
+    };
+    for (const auto& entry : issues)
+    {
+        if (entry.section != section)
+            continue;
+        if (hasSub(entry.issue, "Harsh") || hasSub(entry.issue, "Sibil"))
+            ++harshHits;
+        if (hasSub(entry.issue, "Mud") || hasSub(entry.issue, "Low"))
+            ++mudHits;
+        if (hasSub(entry.issue, "Phase") || hasSub(entry.issue, "Mono"))
+            ++phaseHits;
+    }
+    if (mudHits > 0)
+        out.extraMudDipDb = -std::clamp(static_cast<float>(mudHits) * 0.65f, 0.0f, 2.5f);
+    if (harshHits > 0)
+        out.extraDeHarshDb = -std::clamp(static_cast<float>(harshHits) * 0.65f, 0.0f, 2.5f);
+    if (phaseHits > 0)
+        out.widthCapScale = std::clamp(1.0f - static_cast<float>(phaseHits) * 0.08f, 0.75f, 1.0f);
+    return out;
+}
+
 } // namespace aiautopan

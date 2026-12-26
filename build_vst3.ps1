@@ -74,8 +74,8 @@ if (-not $SkipInstaller) {
     }
 }
 
-Write-Host "1/4 Configuring Smartass VST (Full + Separate 14-Day Demo) with Visual Studio 2022..." -ForegroundColor Cyan
-& $cmakeExe -S $projDir -B $buildDir -G "Visual Studio 17 2022" -A x64 -DSMARTASS_BUILD_DEMO_TARGET=ON
+Write-Host "1/4 Configuring Smartass VST (Full) with Visual Studio 2022..." -ForegroundColor Cyan
+& $cmakeExe -S $projDir -B $buildDir -G "Visual Studio 17 2022" -A x64 -DSMARTASS_BUILD_DEMO_TARGET=OFF
 if ($LASTEXITCODE -ne 0) {
     throw "CMake configuration failed with exit code $LASTEXITCODE."
 }
@@ -107,12 +107,38 @@ if ($LASTEXITCODE -ne 0) {
     throw "AutoMix telemetry and transport tests failed with exit code $LASTEXITCODE."
 }
 
+foreach ($extraTest in @("InputFuzzTests.exe", "MixIntelligenceTests.exe", "GoldenMixTests.exe")) {
+    $extraTestExe = Join-Path $buildDir "Release\$extraTest"
+    if (Test-Path -LiteralPath $extraTestExe -PathType Leaf) {
+        Write-Host "`nRunning $extraTest..." -ForegroundColor Cyan
+        & $extraTestExe
+        if ($LASTEXITCODE -ne 0) {
+            throw "$extraTest failed with exit code $LASTEXITCODE."
+        }
+    }
+}
+
 $vst3Path = Join-Path $buildDir "AIAutoPanVST_artefacts\Release\VST3\Smartass VST.vst3"
 $standalonePath = Join-Path $buildDir "AIAutoPanVST_artefacts\Release\Standalone\Smartass VST.exe"
 $demoVst3Path = Join-Path $buildDir "AIAutoPanVSTDemo_artefacts\Release\VST3\Smartass VST Demo.vst3"
 $demoStandalonePath = Join-Path $buildDir "AIAutoPanVSTDemo_artefacts\Release\Standalone\Smartass VST Demo.exe"
 $keygenPath = Join-Path $buildDir "Release\SmartassKeygen.exe"
 $keygenGuiPath = Join-Path $buildDir "Release\SmartassKeygenGUI.exe"
+
+$hostedTestExe = Join-Path $buildDir "Release\HostedVst3Tests.exe"
+if ((Test-Path -LiteralPath $hostedTestExe -PathType Leaf) -and (Test-Path $vst3Path)) {
+    Write-Host "`nRunning HostedVst3Tests (Full + Demo)..." -ForegroundColor Cyan
+    & $hostedTestExe $vst3Path
+    if ($LASTEXITCODE -ne 0) {
+        throw "HostedVst3Tests (Full) failed with exit code $LASTEXITCODE."
+    }
+    if (Test-Path $demoVst3Path) {
+        & $hostedTestExe $demoVst3Path
+        if ($LASTEXITCODE -ne 0) {
+            throw "HostedVst3Tests (Demo) failed with exit code $LASTEXITCODE."
+        }
+    }
+}
 
 # Optional external Tracktion pluginval check if installed on system PATH
 $pluginval = Get-Command "pluginval.exe" -ErrorAction SilentlyContinue
@@ -165,9 +191,7 @@ function Invoke-AuthenticodeSign {
 if (-not $SkipInstaller) {
     $releaseBinaries = @(
         (Join-Path $vst3Path "Contents\x86_64-win\Smartass VST.vst3"),
-        $standalonePath,
-        (Join-Path $demoVst3Path "Contents\x86_64-win\Smartass VST Demo.vst3"),
-        $demoStandalonePath
+        $standalonePath
     )
     foreach ($binary in $releaseBinaries) {
         if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) {
@@ -184,28 +208,19 @@ if (-not $SkipInstaller) {
 
 Invoke-AuthenticodeSign @(
     (Join-Path $vst3Path "Contents\x86_64-win\Smartass VST.vst3"),
-    $standalonePath,
-    (Join-Path $demoVst3Path "Contents\x86_64-win\Smartass VST Demo.vst3"),
-    $demoStandalonePath
+    $standalonePath
 )
 
 if (-not $SkipInstaller) {
-    Write-Host "`n4/4 Building Windows EXE Installers (Full + Separate 14-Day Demo) with Inno Setup..." -ForegroundColor Cyan
+    Write-Host "`n4/4 Building Windows EXE Installer (Full) with Inno Setup..." -ForegroundColor Cyan
     $issFull = Join-Path $projDir "Installer\AIAutoPanSetup.iss"
-    $issDemo = Join-Path $projDir "Installer\AIAutoPanDemoSetup.iss"
     & $iscc "/DMyAppVersion=$appVersion" $issFull
     if ($LASTEXITCODE -ne 0) {
         Write-Error "Full Installer compilation failed with exit code $LASTEXITCODE!"
         exit $LASTEXITCODE
     }
-    & $iscc "/DMyAppVersion=$appVersion" $issDemo
-    if ($LASTEXITCODE -ne 0) {
-        Write-Error "Demo Installer compilation failed with exit code $LASTEXITCODE!"
-        exit $LASTEXITCODE
-    }
     Invoke-AuthenticodeSign @(
-        (Join-Path $projDir "dist\SmartassVST_Setup_v$appVersion.exe"),
-        (Join-Path $projDir "dist\SmartassVST_Demo_Setup_v$appVersion.exe")
+        (Join-Path $projDir "dist\SmartassVST_Setup_v$appVersion.exe")
     )
     Write-Host "`nInstallers created in: $(Join-Path $projDir 'dist')" -ForegroundColor Green
 }

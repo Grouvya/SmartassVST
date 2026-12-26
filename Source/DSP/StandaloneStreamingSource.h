@@ -61,6 +61,13 @@ public:
         size_t nextLease = 0;
         FilterLease filter;
         RenderResult result;
+        if (left == nullptr || right == nullptr || count <= 0 || length <= 0)
+        {
+            result.playing = false;
+            return result;
+        }
+        if (!std::isfinite(position) || position < 0.0)
+            position = 0.0;
         const double end = static_cast<double>(length);
         wantedLoop.store(loop, std::memory_order_relaxed);
         if (!std::isfinite(step) || step <= 0.0 || step > 48.0)

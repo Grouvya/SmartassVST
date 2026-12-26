@@ -20,6 +20,37 @@ struct RenderAnalysisRange
     double durationSeconds = 0.0;
 };
 
+struct PeakFirstGainPlan
+{
+    bool valid = false;
+    bool peakConstrained = false;
+    float gainDb = 0.0f;
+    float loudnessShortfallLu = 0.0f;
+};
+
+inline PeakFirstGainPlan planPeakFirstGain(float measuredLufs,
+                                           float measuredTruePeakDbTp,
+                                           float targetLufs,
+                                           float peakCeilingDbTp,
+                                           bool normalizeToTarget,
+                                           float safetyMarginDb = 0.2f) noexcept
+{
+    PeakFirstGainPlan plan;
+    if (!std::isfinite(measuredLufs) || !std::isfinite(measuredTruePeakDbTp)
+        || !std::isfinite(targetLufs) || !std::isfinite(peakCeilingDbTp)
+        || !std::isfinite(safetyMarginDb) || safetyMarginDb < 0.0f || safetyMarginDb > 2.0f)
+        return plan;
+
+    plan.valid = true;
+    const float requestedGainDb = normalizeToTarget ? targetLufs - measuredLufs : 0.0f;
+    const float peakLimitedGainDb = peakCeilingDbTp - measuredTruePeakDbTp - safetyMarginDb;
+    plan.gainDb = std::min(requestedGainDb, peakLimitedGainDb);
+    plan.peakConstrained = normalizeToTarget && requestedGainDb > plan.gainDb + 0.01f;
+    if (plan.peakConstrained)
+        plan.loudnessShortfallLu = std::max(0.0f, targetLufs - (measuredLufs + plan.gainDb));
+    return plan;
+}
+
 struct RenderVerificationResult
 {
     bool valid = false;
@@ -266,6 +297,51 @@ struct RenderVerificationResult
 class RenderVerificationAnalyzer
 {
     friend class OfflineBatchStemRenderer;
+
+    static bool measureBufferTruePeakDbTp(const juce::AudioBuffer<float>& buffer,
+                                          float& truePeakDbTp,
+                                          const std::atomic<bool>* cancelRequested = nullptr)
+    {
+        std::array<float, 12> historyLeft {};
+        std::array<float, 12> historyRight {};
+        float peak = 0.0f;
+        const int channels = buffer.getNumChannels();
+        if (channels < 1)
+            return false;
+
+        for (int position = 0; position < buffer.getNumSamples(); ++position)
+        {
+            if ((position & 16383) == 0 && cancelRequested != nullptr
+                && cancelRequested->load(std::memory_order_relaxed))
+                return false;
+            const float left = buffer.getSample(0, position);
+            const float right = channels > 1 ? buffer.getSample(1, position) : left;
+            if (!std::isfinite(left) || !std::isfinite(right))
+                return false;
+            for (size_t tap = 0; tap + 1 < historyLeft.size(); ++tap)
+            {
+                historyLeft[tap] = historyLeft[tap + 1];
+                historyRight[tap] = historyRight[tap + 1];
+            }
+            historyLeft.back() = left;
+            historyRight.back() = right;
+            peak = std::max(peak, std::max(SpectralAnalyzer::ituTruePeak4x(historyLeft),
+                                           SpectralAnalyzer::ituTruePeak4x(historyRight)));
+        }
+        for (size_t tail = 0; tail < historyLeft.size(); ++tail)
+        {
+            for (size_t tap = 0; tap + 1 < historyLeft.size(); ++tap)
+            {
+                historyLeft[tap] = historyLeft[tap + 1];
+                historyRight[tap] = historyRight[tap + 1];
+            }
+            historyLeft.back() = historyRight.back() = 0.0f;
+            peak = std::max(peak, std::max(SpectralAnalyzer::ituTruePeak4x(historyLeft),
+                                           SpectralAnalyzer::ituTruePeak4x(historyRight)));
+        }
+        truePeakDbTp = 20.0f * std::log10(std::max(peak, 1.0e-9f));
+        return std::isfinite(truePeakDbTp);
+    }
 
     static bool measureBufferLoudness(const juce::AudioBuffer<float>& buffer, double sampleRate,
                                       float& integratedLufs, const std::atomic<bool>* cancelRequested = nullptr)
@@ -1053,5 +1129,156 @@ private:
         double sumMonoSquared = 0.0;
     };
 };
+
+struct StemPackPreflightReport
+{
+    bool hasSilentStem = false;
+    bool hasSumClipRisk = false;
+    bool hasMonoPhaseRisk = false;
+    std::vector<std::string> silentStemNames;
+    std::vector<std::string> warnings;
+};
+
+// Pre-flight audit for multi-stem WAV/FLAC export packs: checks dead/silent stems, summed-bus clipping, and mono fold-down loss.
+inline StemPackPreflightReport validateStemPackPreflight(const std::vector<std::string>& names,
+                                                         const std::vector<float>& rmsDb,
+                                                         const std::vector<float>& peakLinear,
+                                                         const std::vector<float>& monoLossDb)
+{
+    StemPackPreflightReport rep;
+    const size_t n = std::min({ names.size(), rmsDb.size(), peakLinear.size(), monoLossDb.size() });
+    double sumPeak = 0.0;
+    for (size_t i = 0; i < n; ++i)
+    {
+        if (!std::isfinite(rmsDb[i]) || rmsDb[i] <= -72.0f)
+        {
+            rep.hasSilentStem = true;
+            rep.silentStemNames.push_back(names[i]);
+            rep.warnings.push_back("Silent or near-dead stem: " + names[i]);
+        }
+        if (std::isfinite(peakLinear[i]))
+            sumPeak += static_cast<double>(std::max(0.0f, peakLinear[i]));
+        if (std::isfinite(monoLossDb[i]) && monoLossDb[i] < -3.0f)
+        {
+            rep.hasMonoPhaseRisk = true;
+            rep.warnings.push_back("Mono fold-down phase loss (>3 dB) on stem: " + names[i]);
+        }
+    }
+    if (sumPeak > 1.05)
+    {
+        rep.hasSumClipRisk = true;
+        rep.warnings.push_back("Summed stem pack peak risk exceeds 0 dBFS (" + std::to_string(static_cast<int>(sumPeak * 100.0)) + "% FS).");
+    }
+    return rep;
+}
+
+struct PreExportLoudnessForecast
+{
+    bool valid = false;
+    float predictedLufs = -14.0f;
+    float predictedTruePeakDbTp = -1.0f;
+    float shortfallLu = 0.0f;
+    bool warnHighShortfall = false;
+};
+
+// Fast pre-export loudness & true-peak simulator predicting shortfall before running a full batch render.
+inline PreExportLoudnessForecast forecastPreExportLoudness(float measuredLufs,
+                                                           float measuredTruePeakDbTp,
+                                                           float targetLufs,
+                                                           float ceilingDbTp) noexcept
+{
+    PreExportLoudnessForecast f;
+    const auto plan = planPeakFirstGain(measuredLufs, measuredTruePeakDbTp, targetLufs, ceilingDbTp, true);
+    if (!plan.valid)
+        return f;
+    f.valid = true;
+    f.predictedLufs = measuredLufs + plan.gainDb;
+    f.predictedTruePeakDbTp = measuredTruePeakDbTp + plan.gainDb;
+    f.shortfallLu = plan.loudnessShortfallLu;
+    f.warnHighShortfall = (f.shortfallLu > 1.5f);
+    return f;
+}
+
+struct DitherAdvice
+{
+    bool useNoiseShaping = true;
+    bool warnQuietTailTruncation = false;
+    std::string recommendation;
+};
+
+// Recommends TPDF vs F-weighted noise-shaped dithering and checks 16-bit tail truncation risk.
+inline DitherAdvice adviseExportDither(int bitDepth,
+                                       float dynamicRangePlr,
+                                       float quietestStemRmsDb = -30.0f)
+{
+    DitherAdvice adv;
+    if (bitDepth >= 32)
+    {
+        adv.useNoiseShaping = false;
+        adv.recommendation = "32-bit float export: no dithering required.";
+    }
+    else if (bitDepth == 16)
+    {
+        adv.useNoiseShaping = (dynamicRangePlr >= 9.0f);
+        adv.warnQuietTailTruncation = (quietestStemRmsDb < -42.0f);
+        adv.recommendation = adv.warnQuietTailTruncation
+            ? "16-bit export with quiet stems: enable F-weighted noise shaping or upgrade to 24-bit."
+            : "16-bit export: apply TPDF / psychoacoustic noise-shaped dither.";
+    }
+    else
+    {
+        adv.useNoiseShaping = true;
+        adv.recommendation = "24-bit export: apply subtle TPDF dither.";
+    }
+    return adv;
+}
+
+struct ReleaseGateVerdict
+{
+    bool readyForRelease = true;
+    int score0to100 = 100;
+    std::vector<std::string> blockers;
+};
+
+// Unified Pre-Release Mastering Gate combining LUFS, True Peak, Mono Fold, Mix Health, and Stem Integrity.
+inline ReleaseGateVerdict evaluatePreReleaseGate(float integratedLufs,
+                                                 float maxTruePeakDbTp,
+                                                 float monoFoldLossDb,
+                                                 int mixHealthScore,
+                                                 bool anySilentStem)
+{
+    ReleaseGateVerdict v;
+    int score = std::clamp(mixHealthScore, 0, 100);
+    if (maxTruePeakDbTp > -0.8f)
+    {
+        v.readyForRelease = false;
+        v.blockers.push_back("True-Peak ceiling exceeds -0.8 dBTP; risk of inter-sample clipping.");
+        score -= 20;
+    }
+    if (monoFoldLossDb < -3.0f)
+    {
+        v.readyForRelease = false;
+        v.blockers.push_back("Mono fold-down loss exceeds 3 dB; check phase/stereo width.");
+        score -= 18;
+    }
+    if (anySilentStem)
+    {
+        v.readyForRelease = false;
+        v.blockers.push_back("Silent or dead stem detected in export pack.");
+        score -= 15;
+    }
+    if (integratedLufs < -20.0f)
+    {
+        v.blockers.push_back("Integrated loudness below -20 LUFS; consider raising limiter drive.");
+        score -= 10;
+    }
+    if (mixHealthScore < 75)
+    {
+        v.readyForRelease = false;
+        v.blockers.push_back("Mix Health below 75%; run Mix Doctor fixes.");
+    }
+    v.score0to100 = std::clamp(score, 0, 100);
+    return v;
+}
 
 } // namespace aiautopan

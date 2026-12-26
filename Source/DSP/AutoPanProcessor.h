@@ -19,6 +19,11 @@ namespace aiautopan
 
 inline constexpr double kTwoPi = 6.28318530717958647692;
 
+inline float finiteClamp(float value, float minVal, float maxVal, float fallback) noexcept
+{
+    return std::isfinite(value) ? std::clamp(value, minVal, maxVal) : fallback;
+}
+
 struct StereoBiquad
 {
     void reset() noexcept
@@ -542,6 +547,9 @@ public:
         aiCompScHpL = aiCompScHpR = 0.0f;
         masterDcLpL = masterDcLpR = 0.0f;
         snarePocketTrig = 0.0f;
+        for (auto& eq : pairwiseScEqBank)
+            eq.reset();
+        smoothedPairwiseScDbBank.fill(0.0f);
         consoleAdaaPrevL = consoleAdaaPrevR = 0.0f;
         masterGlueScHpL = masterGlueScHpR = 0.0f;
         deClipAdaaPrevL = deClipAdaaPrevR = 0.0f;
@@ -590,6 +598,9 @@ public:
         aiCompScHpL = aiCompScHpR = 0.0f;
         masterDcLpL = masterDcLpR = 0.0f;
         snarePocketTrig = 0.0f;
+        for (auto& eq : pairwiseScEqBank)
+            eq.reset();
+        smoothedPairwiseScDbBank.fill(0.0f);
         neveDcCoeff = onePoleCoeff(14.0f);
         tapeLpCoeff = onePoleCoeff(2900.0f);
         consoleAdaaPrevL = consoleAdaaPrevR = 0.0f;
@@ -754,6 +765,15 @@ public:
             n.reset();
         smoothedClashNotchDb = 0.0f;
         noteClashNotchHz = 0.0f;
+        for (auto& h : humNotch)
+            h.reset();
+        roomModeNotch.reset();
+        humTargetHz = 0.0f;
+        smoothedHumDipDb = 0.0f;
+        roomModeTargetHz = 0.0f;
+        smoothedRoomModeDipDb = 0.0f;
+        ttSplitLpL = ttSplitLpR = 0.0f;
+        ttFastEnv = ttSlowEnv = 0.0f;
         headroomEnv = 0.0f;
 
         // v15.0: AI Spotlight Fader Rider + Dynamic Proximity De-Boomer
@@ -866,6 +886,9 @@ public:
 
         for (auto& eq : unmaskEq)
             eq.reset();
+        for (auto& eq : pairwiseScEqBank)
+            eq.reset();
+        smoothedPairwiseScDbBank.fill(0.0f);
         resonanceNotch.reset();
         airShelf.reset();
 
@@ -947,6 +970,9 @@ public:
         aiCompScHpL = aiCompScHpR = 0.0f;
         masterDcLpL = masterDcLpR = 0.0f;
         snarePocketTrig = 0.0f;
+        for (auto& eq : pairwiseScEqBank)
+            eq.reset();
+        smoothedPairwiseScDbBank.fill(0.0f);
         consoleAdaaPrevL = consoleAdaaPrevR = 0.0f;
         masterGlueScHpL = masterGlueScHpR = 0.0f;
         deClipAdaaPrevL = deClipAdaaPrevR = 0.0f;
@@ -1032,6 +1058,13 @@ public:
         for (auto& n : noteClashNotch)
             n.reset();
         smoothedClashNotchDb = 0.0f;
+        for (auto& h : humNotch)
+            h.reset();
+        roomModeNotch.reset();
+        smoothedHumDipDb = 0.0f;
+        smoothedRoomModeDipDb = 0.0f;
+        ttSplitLpL = ttSplitLpR = 0.0f;
+        ttFastEnv = ttSlowEnv = 0.0f;
         headroomEnv = 0.0f;
         spotlightSmoothed.reset(currentSampleRate, 0.12);
         spotlightSmoothed.setCurrentAndTargetValue(1.0f);
@@ -1093,6 +1126,9 @@ public:
         monFilter2.reset();
         for (auto& eq : unmaskEq)
             eq.reset();
+        for (auto& eq : pairwiseScEqBank)
+            eq.reset();
+        smoothedPairwiseScDbBank.fill(0.0f);
         resonanceNotch.reset();
         airShelf.reset();
         lfoPhaseRad = 0.0;
@@ -1110,7 +1146,11 @@ public:
     }
 
     void setMasterBusMode(bool enabled) noexcept { masterBusMode = enabled; }
-    void setMasterMakeupDb(float db) noexcept { masterMakeupLinear = std::pow(10.0f, std::clamp(db, -5.0f, 5.5f) / 20.0f); }
+    void setMasterMakeupDb(float db) noexcept
+    {
+        const float safeDb = std::isfinite(db) ? std::clamp(db, -5.0f, 10.0f) : 0.0f;
+        masterMakeupLinear = std::pow(10.0f, safeDb / 20.0f);
+    }
     void setAutoMasterProfile(bool active,
                               float inputTrimDb, float lrBalanceDb,
                               float subDb, float subShelfFreqHz,
@@ -1129,26 +1169,27 @@ public:
         autoMasterActive = active;
         autoMasterMixSmoothed.setTargetValue(active ? 1.0f : 0.0f);
         autoMasterMatchBypass = equalLoudnessMatch;
-        autoMasterTapeWarmth = std::clamp(analogTapeWarmth, 0.0f, 0.20f);
-        autoMasterInputTrimLin = std::pow(10.0f, std::clamp(inputTrimDb, -4.5f, 0.0f) / 20.0f);
-        const float balDb = std::clamp(lrBalanceDb, -1.0f, 1.0f);
+        autoMasterTapeWarmth = finiteClamp(analogTapeWarmth, 0.0f, 0.20f, 0.0f);
+        autoMasterInputTrimLin = std::pow(10.0f, finiteClamp(inputTrimDb, -4.5f, 0.0f, 0.0f) / 20.0f);
+        const float balDb = finiteClamp(lrBalanceDb, -1.0f, 1.0f, 0.0f);
         autoMasterLrBalL = std::pow(10.0f, (-0.5f * balDb) / 20.0f);
         autoMasterLrBalR = std::pow(10.0f, ( 0.5f * balDb) / 20.0f);
-        autoMasterSubDb  = std::clamp(subDb,  -2.5f, 2.5f);
+        autoMasterSubDb  = finiteClamp(subDb,  -2.5f, 2.5f, 0.0f);
         autoMasterSubLin = std::pow(10.0f, autoMasterSubDb / 20.0f);
-        const float effSubHz = std::clamp(subShelfFreqHz, 45.0f, 65.0f);
-        autoMasterMudDb  = std::clamp(mudDb,  -3.2f, 0.4f);
-        autoMasterPresDb = std::clamp(presDb, -2.0f, 2.0f);
-        autoMasterAirDb  = std::clamp(airDb,  -1.8f, 2.8f);
+        const float effSubHz = finiteClamp(subShelfFreqHz, 45.0f, 65.0f, 55.0f);
+        autoMasterMudDb  = finiteClamp(mudDb,  -3.2f, 0.4f, 0.0f);
+        autoMasterPresDb = finiteClamp(presDb, -2.0f, 2.0f, 0.0f);
+        autoMasterAirDb  = finiteClamp(airDb,  -1.8f, 2.8f, 0.0f);
         autoMasterAirLin = std::pow(10.0f, autoMasterAirDb / 20.0f);
-        autoMasterMidSideWidth = std::clamp(midSideWidth, 0.88f, 1.15f);
-        autoMasterSubHpfHz = std::clamp(subRumbleHpfHz, 20.0f, 36.0f);
-        autoMasterSideLowCutHz = (sideLowCutHz > 40.0f) ? std::clamp(sideLowCutHz, 80.0f, 160.0f) : 0.0f;
-        const float effMudHz  = std::clamp(mudFreqHz,  158.0f, 400.0f);
-        const float effPresHz = std::clamp(presFreqHz, 1580.0f, 5000.0f);
+        autoMasterMidSideWidth = finiteClamp(midSideWidth, 0.88f, 1.15f, 1.0f);
+        autoMasterSubHpfHz = finiteClamp(subRumbleHpfHz, 20.0f, 36.0f, 24.0f);
+        autoMasterSideLowCutHz = (std::isfinite(sideLowCutHz) && sideLowCutHz > 40.0f)
+            ? std::clamp(sideLowCutHz, 80.0f, 160.0f) : 0.0f;
+        const float effMudHz  = finiteClamp(mudFreqHz,  158.0f, 400.0f, 260.0f);
+        const float effPresHz = finiteClamp(presFreqHz, 1580.0f, 5000.0f, 3200.0f);
         if (active)
         {
-            const float effBmHz = std::clamp(bassMonoHz, 80.0f, 145.0f);
+            const float effBmHz = finiteClamp(bassMonoHz, 80.0f, 145.0f, 120.0f);
             if (std::abs(effBmHz - lastCutoffHz) > 2.0f)
             {
                 lastCutoffHz = effBmHz;
@@ -1169,45 +1210,74 @@ public:
             masterAutoAirEq.setHighShelf(currentSampleRate, 11000.0f, autoMasterAirDb);
             masterAutoAirSideEq.setHighShelf(currentSampleRate, 11000.0f, autoMasterAirDb * ((autoMasterMidSideWidth < 1.0f) ? 0.75f : 1.0f));
         }
-        autoMbLowThresh  = std::clamp(lowTh, 0.07f, 0.72f);
-        autoMbMidThresh  = std::clamp(midTh, 0.07f, 0.72f);
-        autoMbHighThresh = std::clamp(hiTh,  0.07f, 0.68f);
-        autoMbLowExp     = (1.0f / std::clamp(lowRatio, 1.20f, 3.00f)) - 1.0f;
-        autoMbMidExp     = (1.0f / std::clamp(midRatio, 1.15f, 2.60f)) - 1.0f;
-        autoMbHighExp    = (1.0f / std::clamp(hiRatio,  1.15f, 2.50f)) - 1.0f;
-        autoMbLowMakeupLin  = std::pow(10.0f, std::clamp(lowMkDb, -1.2f, 1.2f) / 20.0f);
-        autoMbMidMakeupLin  = std::pow(10.0f, std::clamp(midMkDb, -1.2f, 1.2f) / 20.0f);
-        autoMbHighMakeupLin = std::pow(10.0f, std::clamp(hiMkDb,  -1.2f, 1.2f) / 20.0f);
-        autoMasterLimDriveLin = std::pow(10.0f, std::clamp(limDriveDb, -3.0f, 6.0f) / 20.0f);
-        autoMasterLimCeilLin  = std::pow(10.0f, std::clamp(limCeilDb, -2.0f, -0.2f) / 20.0f);
-        autoMasterLimRelSec   = std::clamp(limRelMs, 20.0f, 75.0f) * 0.001f;
-        autoMasterLimKneeRatio = std::clamp(limKneeRatio, 0.80f, 0.92f);
+        autoMbLowThresh  = finiteClamp(lowTh, 0.07f, 0.72f, 0.35f);
+        autoMbMidThresh  = finiteClamp(midTh, 0.07f, 0.72f, 0.35f);
+        autoMbHighThresh = finiteClamp(hiTh,  0.07f, 0.68f, 0.35f);
+        autoMbLowExp     = (1.0f / finiteClamp(lowRatio, 1.20f, 3.00f, 1.50f)) - 1.0f;
+        autoMbMidExp     = (1.0f / finiteClamp(midRatio, 1.15f, 2.60f, 1.50f)) - 1.0f;
+        autoMbHighExp    = (1.0f / finiteClamp(hiRatio,  1.15f, 2.50f, 1.40f)) - 1.0f;
+        autoMbLowMakeupLin  = std::pow(10.0f, finiteClamp(lowMkDb, -1.2f, 1.2f, 0.0f) / 20.0f);
+        autoMbMidMakeupLin  = std::pow(10.0f, finiteClamp(midMkDb, -1.2f, 1.2f, 0.0f) / 20.0f);
+        autoMbHighMakeupLin = std::pow(10.0f, finiteClamp(hiMkDb,  -1.2f, 1.2f, 0.0f) / 20.0f);
+        autoMasterLimDriveLin = std::pow(10.0f, finiteClamp(limDriveDb, -3.0f, 6.0f, 0.0f) / 20.0f);
+        autoMasterLimCeilLin  = std::pow(10.0f, finiteClamp(limCeilDb, -2.0f, -0.2f, -1.0f) / 20.0f);
+        autoMasterLimRelSec   = finiteClamp(limRelMs, 20.0f, 75.0f, 40.0f) * 0.001f;
+        autoMasterLimKneeRatio = finiteClamp(limKneeRatio, 0.80f, 0.92f, 0.84f);
     }
     void setAutoMasterExtendedEq(float nasalDb, float nasalHz, float biteDb, float biteHz) noexcept
     {
-        autoMasterNasalDb = std::clamp(nasalDb, -2.5f, 0.5f);
-        autoMasterBiteDb  = std::clamp(biteDb,  -2.2f, 0.5f);
+        autoMasterNasalDb = finiteClamp(nasalDb, -2.5f, 0.5f, 0.0f);
+        autoMasterBiteDb  = finiteClamp(biteDb,  -2.2f, 0.5f, 0.0f);
         if (currentSampleRate > 1000.0)
         {
-            masterAutoNasalEq.setPeak(currentSampleRate, std::clamp(nasalHz, 630.0f, 1260.0f), 1.3f, autoMasterNasalDb);
-            masterAutoBiteEq.setPeak(currentSampleRate,  std::clamp(biteHz, 3980.0f, 6685.0f), 1.2f, autoMasterBiteDb);
+            masterAutoNasalEq.setPeak(currentSampleRate, finiteClamp(nasalHz, 630.0f, 1260.0f, 800.0f), 1.3f, autoMasterNasalDb);
+            masterAutoBiteEq.setPeak(currentSampleRate,  finiteClamp(biteHz, 3980.0f, 6685.0f, 5000.0f), 1.2f, autoMasterBiteDb);
         }
     }
-    void setAutoMasterDynamic(int sectionIdx, float closedLoopLufsTrimDb) noexcept
+    void setAutoMasterDynamic(int sectionIdx, float closedLoopLufsTrimDb, float sectionLufsOffsetDb = 0.0f) noexcept
     {
-        // v84.0: Macro-Dynamic Mastering (Breakdown=-0.6dB/0.94x, Buildup=-0.3dB/0.97x, Drop=+0.5dB/1.04x)
+        // v84.0: Macro-Dynamic Mastering (Breakdown=-0.6dB/0.94x, Buildup=-0.3dB/0.97x, Drop=+0.5dB/1.04x) + Section LUFS offset
         const float secDb = (sectionIdx == 0) ? 0.5f : ((sectionIdx == 1) ? -0.6f : ((sectionIdx == 2) ? -0.3f : 0.0f));
-        autoMasterSecDriveLin   = std::pow(10.0f, secDb / 20.0f);
+        const float safeSecOffsetDb = finiteClamp(sectionLufsOffsetDb, -6.0f, 3.0f, 0.0f);
+        autoMasterSecDriveLin   = std::pow(10.0f, (secDb + safeSecOffsetDb) / 20.0f);
         autoMasterSecWidthScale = (sectionIdx == 0) ? 1.04f : ((sectionIdx == 1) ? 0.94f : ((sectionIdx == 2) ? 0.97f : 1.0f));
-        autoMasterLufsServoLin  = std::pow(10.0f, std::clamp(closedLoopLufsTrimDb, -1.8f, 1.8f) / 20.0f);
+        autoMasterLufsServoLin  = std::pow(10.0f, finiteClamp(closedLoopLufsTrimDb, -1.8f, 1.8f, 0.0f) / 20.0f);
+    }
+
+    static constexpr size_t kMaxPairwiseScRules = 4;
+
+    void setBandLimitedPairwiseSidechainBank(const std::array<float, kMaxPairwiseScRules>& centerHz,
+                                             const std::array<float, kMaxPairwiseScRules>& q,
+                                             const std::array<float, kMaxPairwiseScRules>& gainReductionDb) noexcept
+    {
+        const float slew = blockSlewCoeff(0.28f);
+        for (size_t k = 0; k < kMaxPairwiseScRules; ++k)
+        {
+            const float safeHz = finiteClamp(centerHz[k], 40.0f, 16000.0f, 1000.0f);
+            const float safeQ = finiteClamp(q[k], 0.4f, 6.0f, 1.2f);
+            const float safeDb = finiteClamp(gainReductionDb[k], -6.0f, 0.0f, 0.0f);
+            smoothedPairwiseScDbBank[k] += slew * (safeDb - smoothedPairwiseScDbBank[k]);
+            if (smoothedPairwiseScDbBank[k] < -0.08f)
+                pairwiseScEqBank[k].setPeak(currentSampleRate, safeHz, safeQ, smoothedPairwiseScDbBank[k]);
+            else if (std::abs(pairwiseScEqBank[k].lastGainDb) > 0.01f)
+                pairwiseScEqBank[k].setIdentity();
+        }
+    }
+
+    void setBandLimitedPairwiseSidechain(float centerHz, float q, float gainReductionDb) noexcept
+    {
+        setBandLimitedPairwiseSidechainBank(
+            { centerHz, 1000.0f, 1000.0f, 1000.0f },
+            { q, 1.2f, 1.2f, 1.2f },
+            { gainReductionDb, 0.0f, 0.0f, 0.0f });
     }
     void setLeadPocketCenterHz(float hz) noexcept
     {
-        leadPocketCenterHz = (hz > 150.0f) ? std::clamp(hz, 400.0f, 4000.0f) : 1800.0f;
+        leadPocketCenterHz = (std::isfinite(hz) && hz > 150.0f) ? std::clamp(hz, 400.0f, 4000.0f) : 1800.0f;
     }
     void setMasterGlueLowHz(float hz) noexcept
     {
-        const float clamped = std::clamp(hz, 90.0f, 140.0f);
+        const float clamped = finiteClamp(hz, 90.0f, 140.0f, 110.0f);
         if (std::abs(clamped - lastMasterGlueLowHz) > 3.0f)
         {
             lastMasterGlueLowHz = clamped;
@@ -1218,12 +1288,13 @@ public:
     void setPhaseAlignment(bool invertPolarity, float delayMs) noexcept
     {
         phaseInvert = invertPolarity;
-        phaseDelaySamples = std::clamp(delayMs * 0.001f * static_cast<float>(currentSampleRate), 0.0f, static_cast<float>(phaseDelayBufLen - 4));
+        const float safeDelayMs = std::isfinite(delayMs) ? delayMs : 0.0f;
+        phaseDelaySamples = std::clamp(safeDelayMs * 0.001f * static_cast<float>(currentSampleRate), 0.0f, static_cast<float>(phaseDelayBufLen - 4));
     }
     void setDuckingDelayAndTighten(float delayMix01, float tighten01) noexcept
     {
-        targetDelayMix = std::clamp(delayMix01, 0.0f, 0.38f);
-        targetTighten = std::clamp(tighten01, 0.0f, 1.0f);
+        targetDelayMix = finiteClamp(delayMix01, 0.0f, 0.38f, 0.0f);
+        targetTighten = finiteClamp(tighten01, 0.0f, 1.0f, 0.0f);
     }
     void setV59VocalPreDelayFloor(bool isVocalLead) noexcept
     {
@@ -1243,11 +1314,12 @@ public:
     void setV5Engines(bool midOnlyEq, float deEss01, float hallVerbMix01, int monitorModeIdx) noexcept
     {
         midOnlyUnmask = midOnlyEq;
-        targetDeEss = std::clamp(deEss01, 0.0f, 1.0f);
-        targetHallVerbMix = std::clamp(hallVerbMix01, 0.0f, 0.42f);
-        if (monitorModeIdx != currentMonitorMode)
+        targetDeEss = finiteClamp(deEss01, 0.0f, 1.0f, 0.0f);
+        targetHallVerbMix = finiteClamp(hallVerbMix01, 0.0f, 0.42f, 0.0f);
+        const int clampedMonitor = std::clamp(monitorModeIdx, 0, 4);
+        if (clampedMonitor != currentMonitorMode)
         {
-            currentMonitorMode = std::clamp(monitorModeIdx, 0, 4);
+            currentMonitorMode = clampedMonitor;
             monFilter1.reset();
             monFilter2.reset();
             if (currentMonitorMode == 1) // Club PA
@@ -1279,27 +1351,27 @@ public:
     }
     void setV6Engines(float hpfHz, float wLow, float wMid, float wHigh, int limiterCharIdx) noexcept
     {
-        autoHpfCutoffHz = std::clamp(hpfHz, 0.0f, 300.0f);
+        autoHpfCutoffHz = finiteClamp(hpfHz, 0.0f, 300.0f, 0.0f);
         const float effHpf = (masterBusMode && proCleanMix) ? std::max(autoHpfCutoffHz, 28.0f) : autoHpfCutoffHz;
         if (effHpf >= 20.0f)
         {
             autoHpf.setHighPass(currentSampleRate, effHpf, 0.7071f);
             autoHpf2.setHighPass(currentSampleRate, effHpf, 0.7071f);
         }
-        targetWidthLow = std::clamp(wLow, 0.0f, 1.5f);
-        targetWidthMid = std::clamp(wMid, 0.0f, 1.75f);
-        targetWidthHigh = std::clamp(wHigh, 0.0f, 1.85f);
+        targetWidthLow = finiteClamp(wLow, 0.0f, 1.5f, 1.0f);
+        targetWidthMid = finiteClamp(wMid, 0.0f, 1.75f, 1.0f);
+        targetWidthHigh = finiteClamp(wHigh, 0.0f, 1.85f, 1.0f);
         limiterCharacter = std::clamp(limiterCharIdx, 0, 2);
     }
     void setV7Engines(float airLiftDb) noexcept
     {
-        airLiftGainDb = std::clamp(airLiftDb, 0.0f, 3.5f);
+        airLiftGainDb = finiteClamp(airLiftDb, 0.0f, 3.5f, 0.0f);
         updateConsolidatedChannelEq();
     }
     void setV8Engines(float mudDipDb, float parallelMix01) noexcept
     {
-        smoothedMudDipDb += blockSlewCoeff(0.22f) * (std::clamp(mudDipDb, -4.5f, 0.0f) - smoothedMudDipDb);
-        targetParallelCrush = std::clamp(parallelMix01, 0.0f, 0.45f);
+        smoothedMudDipDb += blockSlewCoeff(0.22f) * (finiteClamp(mudDipDb, -4.5f, 0.0f, 0.0f) - smoothedMudDipDb);
+        targetParallelCrush = finiteClamp(parallelMix01, 0.0f, 0.45f, 0.0f);
         updateConsolidatedChannelEq();
     }
     void setV9Engines(float contrastPan,
@@ -1309,16 +1381,17 @@ public:
                       bool phaseGuardOn,
                       const std::array<float, 4>& userStemTrimDb) noexcept
     {
-        contrastSpacePan = std::clamp(contrastPan, -0.85f, 0.85f);
+        contrastSpacePan = finiteClamp(contrastPan, -0.85f, 0.85f, 0.0f);
         stemRemixEnabled = stemRemixOn;
         stemGenre = genre;
-        stemRescueStrength = std::clamp(stemRescueStrength01, 0.0f, 1.0f);
+        stemRescueStrength = finiteClamp(stemRescueStrength01, 0.0f, 1.0f, 0.0f);
         stemPhaseGuard = phaseGuardOn;
-        stemUserTrimDb = userStemTrimDb;
+        for (size_t i = 0; i < 4; ++i)
+            stemUserTrimDb[i] = finiteClamp(userStemTrimDb[i], -12.0f, 12.0f, 0.0f);
     }
     void setInLinkedMultiTrackMix(bool linked) noexcept { inLinkedMultiTrackMix = linked; }
-    void setSidechainReleaseMs(float relMs) noexcept { customScReleaseMs = std::clamp(relMs, 0.0f, 600.0f); }
-    void setSidechainCrestScale(float scale) noexcept { scCrestScale = std::clamp(scale, 0.60f, 1.15f); }
+    void setSidechainReleaseMs(float relMs) noexcept { customScReleaseMs = finiteClamp(relMs, 0.0f, 600.0f, 0.0f); }
+    void setSidechainCrestScale(float scale) noexcept { scCrestScale = finiteClamp(scale, 0.60f, 1.15f, 1.0f); }
 
     StemRemixTelemetry getStemTelemetry() const noexcept { return stemEngine.getTelemetry(); }
 
@@ -1332,7 +1405,7 @@ public:
     {
         for (size_t i = 0; i < 6; ++i)
         {
-            float target = std::clamp(eq6Db[i], -5.5f, 3.2f);
+            float target = finiteClamp(eq6Db[i], -5.5f, 3.2f, 0.0f);
             // v52.0: Dynamic Vocal-Gated aiEq6 for upper-mid unmasking cuts so backing instruments breathe during vocal rests
             if (hasSpectralSidechainData && !masterBusMode && (i == 3 || i == 4) && target < -0.15f)
             {
@@ -1343,12 +1416,14 @@ public:
         }
         updateConsolidatedChannelEq();
 
-        aiCompThreshDb = std::clamp(threshDb, -44.0f, -4.0f);
-        aiCompRatio = std::clamp(ratio, 1.2f, 6.0f);
-        aiCompAttackCoeff = 1.0f - std::exp(-1.0f / (std::max(1.0f, attackMs) * 0.001f * static_cast<float>(currentSampleRate)));
-        aiCompReleaseCoeff = 1.0f - std::exp(-1.0f / (std::max(10.0f, releaseMs) * 0.001f * static_cast<float>(currentSampleRate)));
-        aiCompMakeupLin = std::pow(10.0f, std::clamp(makeupDb, 0.0f, 5.5f) / 20.0f);
-        aiCompMix = std::clamp(compMix01, 0.0f, 1.0f);
+        aiCompThreshDb = finiteClamp(threshDb, -44.0f, -4.0f, -18.0f);
+        aiCompRatio = finiteClamp(ratio, 1.2f, 6.0f, 2.0f);
+        const float safeAtkMs = finiteClamp(attackMs, 1.0f, 500.0f, 15.0f);
+        const float safeRelMs = finiteClamp(releaseMs, 10.0f, 2000.0f, 120.0f);
+        aiCompAttackCoeff = 1.0f - std::exp(-1.0f / (safeAtkMs * 0.001f * static_cast<float>(currentSampleRate)));
+        aiCompReleaseCoeff = 1.0f - std::exp(-1.0f / (safeRelMs * 0.001f * static_cast<float>(currentSampleRate)));
+        aiCompMakeupLin = std::pow(10.0f, finiteClamp(makeupDb, 0.0f, 5.5f, 0.0f) / 20.0f);
+        aiCompMix = finiteClamp(compMix01, 0.0f, 1.0f, 0.0f);
     }
 
     float getLastAiCompGrDb() const noexcept { return lastAiCompGrDb; }
@@ -1362,12 +1437,12 @@ public:
     {
         studioFlavor = flavor;
         const float sCoeff13 = blockSlewCoeff(0.20f);
-        smoothedPultecBoostDb += sCoeff13 * (std::clamp(pultecBoostDb, 0.0f, 3.0f) - smoothedPultecBoostDb);
-        smoothedPultecDipDb   += sCoeff13 * (std::clamp(pultecDipDb, -2.5f, 0.0f) - smoothedPultecDipDb);
-        smoothedMaagAirDb     += sCoeff13 * (std::clamp(maagAirDb, 0.0f, 3.0f) - smoothedMaagAirDb);
+        smoothedPultecBoostDb += sCoeff13 * (finiteClamp(pultecBoostDb, 0.0f, 3.0f, 0.0f) - smoothedPultecBoostDb);
+        smoothedPultecDipDb   += sCoeff13 * (finiteClamp(pultecDipDb, -2.5f, 0.0f, 0.0f) - smoothedPultecDipDb);
+        smoothedMaagAirDb     += sCoeff13 * (finiteClamp(maagAirDb, 0.0f, 3.0f, 0.0f) - smoothedMaagAirDb);
 
-        studioConsoleDrive = std::clamp(consoleDrive01, 0.0f, 1.0f);
-        studioTapeGlue = std::clamp(tapeGlue01, 0.0f, 1.0f);
+        studioConsoleDrive = finiteClamp(consoleDrive01, 0.0f, 1.0f, 0.0f);
+        studioTapeGlue = finiteClamp(tapeGlue01, 0.0f, 1.0f, 0.0f);
         updateConsolidatedChannelEq();
     }
 
@@ -1376,16 +1451,115 @@ public:
                                    float inputTrimDb,
                                    bool inputDeClipOn) noexcept
     {
-        studioCleanerAmt = std::clamp(cleanerAmt01, 0.0f, 1.0f);
+        studioCleanerAmt = finiteClamp(cleanerAmt01, 0.0f, 1.0f, 0.0f);
         vocalDePlosiveActive = vocalDePlosiveOn;
-        inputTrimSmoothed.setTargetValue(std::pow(10.0f, std::clamp(inputTrimDb, -9.0f, 9.0f) / 20.0f));
+        inputTrimSmoothed.setTargetValue(std::pow(10.0f, finiteClamp(inputTrimDb, -9.0f, 9.0f, 0.0f) / 20.0f));
         inputDeClipEnabled = inputDeClipOn;
+    }
+
+    // v75.0 AI De-Clipper & Parabolic Peak Reconstructor (reconstructs flat-topped digital clips >= 3 samples)
+    static int reconstructClippedPeaks(float* samples, int numSamples, float clipThreshold = 0.995f) noexcept
+    {
+        if (samples == nullptr || numSamples < 6)
+            return 0;
+        int repairedRuns = 0;
+        int i = 1;
+        while (i < numSamples - 1)
+        {
+            const float v = samples[i];
+            if (std::abs(v) >= clipThreshold)
+            {
+                const float sign = (v >= 0.0f) ? 1.0f : -1.0f;
+                int runEnd = i;
+                while (runEnd + 1 < numSamples - 1 && (samples[runEnd + 1] * sign) >= clipThreshold)
+                    ++runEnd;
+                const int runLen = runEnd - i + 1;
+                if (runLen >= 3 && runLen <= 48)
+                {
+                    const float slopeIn = std::max(0.0f, (samples[i] - samples[i - 1]) * sign);
+                    const float slopeOut = std::max(0.0f, (samples[runEnd] - samples[runEnd + 1]) * sign);
+                    const float archHeight = std::clamp(0.25f * (slopeIn + slopeOut) * static_cast<float>(runLen), 0.01f, 0.28f);
+                    for (int k = 0; k < runLen; ++k)
+                    {
+                        const float u = (static_cast<float>(k) + 0.5f) / static_cast<float>(runLen);
+                        const float parabola = 4.0f * u * (1.0f - u);
+                        samples[i + k] = sign * (clipThreshold + archHeight * parabola);
+                    }
+                    ++repairedRuns;
+                }
+                i = runEnd + 1;
+            }
+            else
+            {
+                ++i;
+            }
+        }
+        return repairedRuns;
+    }
+
+    // v77.0 AI Vocal Breath & Room-Tone Continuity Filler (fills dead-silent gaps with -54 dBFS room tone)
+    static int fillVocalSilenceContinuity(float* samples,
+                                          int numSamples,
+                                          float gateThreshold = 0.004f,
+                                          float roomToneLinear = 0.002f) noexcept
+    {
+        if (samples == nullptr || numSamples < 32)
+            return 0;
+        int filledSamples = 0;
+        uint32_t rng = 0x12345678u;
+        for (int i = 0; i < numSamples; ++i)
+        {
+            if (std::abs(samples[i]) < gateThreshold * 0.25f)
+            {
+                rng = rng * 1664525u + 1013904223u;
+                const float noise = (static_cast<float>(rng & 0xFFFFu) / 32768.0f - 1.0f);
+                samples[i] = noise * roomToneLinear;
+                ++filledSamples;
+            }
+        }
+        return filledSamples;
+    }
+
+    // v81.0 Analog Console L/R Transformer Crosstalk Helper
+    static void applyConsoleCrosstalk(float& l, float& r, float crosstalkLinear = 0.008f) noexcept
+    {
+        const float c = std::clamp(crosstalkLinear, 0.0f, 0.05f);
+        const float inL = l;
+        const float inR = r;
+        l = inL * (1.0f - c) + inR * c;
+        r = inR * (1.0f - c) + inL * c;
+    }
+
+    // v82.0 Consonant-vs-Air Transient-Aware De-Esser Gain Helper (attenuates only sharp sibilant bursts)
+    static float computeTransientDeEssGain(float hiSample,
+                                           float& fastEnv,
+                                           float& slowEnv,
+                                           float strength01) noexcept
+    {
+        const float ax = std::abs(hiSample);
+        fastEnv += ((ax > fastEnv) ? 0.18f : 0.02f) * (ax - fastEnv);
+        slowEnv += ((ax > slowEnv) ? 0.015f : 0.004f) * (ax - slowEnv);
+        const float burst = std::max(0.0f, fastEnv - slowEnv * 1.25f);
+        const float excess = std::clamp(burst * 6.0f, 0.0f, 1.0f);
+        return 1.0f - std::clamp(strength01, 0.0f, 1.0f) * 0.55f * excess;
+    }
+
+    // v83.0 L/R Harmonic Symmetry Checker for Stereo Saturators
+    static void balanceStereoSaturationSymmetry(float& driveL, float& driveR, float rmsL, float rmsR) noexcept
+    {
+        const float sum = rmsL + rmsR;
+        if (sum <= 1.0e-5f)
+            return;
+        const float ratioL = std::clamp(rmsL / sum, 0.15f, 0.85f);
+        const float ratioR = 1.0f - ratioL;
+        driveL *= std::clamp(0.5f / ratioL, 0.70f, 1.35f);
+        driveR *= std::clamp(0.5f / ratioR, 0.70f, 1.35f);
     }
 
     void setV14NoteClashFix(float clashHz, float notchDb) noexcept
     {
-        noteClashNotchHz = std::clamp(clashHz, 0.0f, 3500.0f);
-        const float targetDb = (noteClashNotchHz >= 35.0f) ? std::clamp(notchDb, -9.5f, 0.0f) : 0.0f;
+        noteClashNotchHz = finiteClamp(clashHz, 0.0f, 3500.0f, 0.0f);
+        const float targetDb = (noteClashNotchHz >= 35.0f) ? finiteClamp(notchDb, -9.5f, 0.0f, 0.0f) : 0.0f;
         smoothedClashNotchDb += blockSlewCoeff(0.12f) * (targetDb - smoothedClashNotchDb);
         if (smoothedClashNotchDb < -0.08f && noteClashNotchHz >= 35.0f)
         {
@@ -1400,6 +1574,33 @@ public:
         }
     }
 
+    void setHumAndRoomCleanup(float humHz, float humDipDb, float roomHz, float roomDipDb) noexcept
+    {
+        humTargetHz = (std::isfinite(humHz) && humHz >= 45.0f && humHz <= 65.0f) ? humHz : 0.0f;
+        const float targetHumDb = (humTargetHz > 0.0f) ? finiteClamp(humDipDb, -12.0f, 0.0f, 0.0f) : 0.0f;
+        smoothedHumDipDb += blockSlewCoeff(0.15f) * (targetHumDb - smoothedHumDipDb);
+        if (smoothedHumDipDb < -0.10f && humTargetHz > 0.0f)
+        {
+            const float nyqCap = static_cast<float>(currentSampleRate) * 0.44f;
+            if (humTargetHz < nyqCap)
+                humNotch[0].setPeak(currentSampleRate, humTargetHz, 9.0f, smoothedHumDipDb);
+            if (humTargetHz * 2.0f < nyqCap)
+                humNotch[1].setPeak(currentSampleRate, humTargetHz * 2.0f, 8.0f, smoothedHumDipDb * 0.55f);
+        }
+
+        roomModeTargetHz = (std::isfinite(roomHz) && roomHz >= 160.0f && roomHz <= 560.0f) ? roomHz : 0.0f;
+        const float targetRoomDb = (roomModeTargetHz > 0.0f) ? finiteClamp(roomDipDb, -6.0f, 0.0f, 0.0f) : 0.0f;
+        smoothedRoomModeDipDb += blockSlewCoeff(0.15f) * (targetRoomDb - smoothedRoomModeDipDb);
+        if (smoothedRoomModeDipDb < -0.08f && roomModeTargetHz > 0.0f)
+            roomModeNotch.setPeak(currentSampleRate, roomModeTargetHz, 4.8f, smoothedRoomModeDipDb);
+    }
+
+    void setTransientTonalSplit(float transBrightDb, float tonalTiltDb) noexcept
+    {
+        targetTransientBrightDb = finiteClamp(transBrightDb, -3.0f, 3.5f, 0.0f);
+        targetTonalBodyTiltDb = finiteClamp(tonalTiltDb, -3.0f, 3.0f, 0.0f);
+    }
+
     void setV14MixHeadroom(bool enabled) noexcept
     {
         mixHeadroomEnabled = enabled;
@@ -1408,16 +1609,16 @@ public:
     void setV15StudioSuite(float spotlightDb,
                            float proximityDeBoom01) noexcept
     {
-        spotlightSmoothed.setTargetValue(std::pow(10.0f, std::clamp(spotlightDb, -3.0f, 2.0f) / 20.0f));
-        proximityDeBoomAmt = std::clamp(proximityDeBoom01, 0.0f, 1.0f);
+        spotlightSmoothed.setTargetValue(std::pow(10.0f, finiteClamp(spotlightDb, -3.0f, 2.0f, 0.0f) / 20.0f));
+        proximityDeBoomAmt = finiteClamp(proximityDeBoom01, 0.0f, 1.0f, 0.0f);
     }
 
     void setV16UltimateStudio(float masterMidCutDb,
                               float masterSideAirDb) noexcept
     {
         const float sCoeff16 = blockSlewCoeff(0.20f);
-        smoothedMasterMidCutDb += sCoeff16 * (std::clamp(masterMidCutDb, -2.5f, 0.0f) - smoothedMasterMidCutDb);
-        smoothedMasterSideAirDb += sCoeff16 * (std::clamp(masterSideAirDb, 0.0f, 2.5f) - smoothedMasterSideAirDb);
+        smoothedMasterMidCutDb += sCoeff16 * (finiteClamp(masterMidCutDb, -2.5f, 0.0f, 0.0f) - smoothedMasterMidCutDb);
+        smoothedMasterSideAirDb += sCoeff16 * (finiteClamp(masterSideAirDb, 0.0f, 2.5f, 0.0f) - smoothedMasterSideAirDb);
         if (smoothedMasterMidCutDb < -0.05f)
             masterMidMudEq.setPeak(currentSampleRate, 250.0f, 1.1f, smoothedMasterMidCutDb);
         if (smoothedMasterSideAirDb > 0.05f)
@@ -1430,7 +1631,7 @@ public:
     }
     void setSubSidechainCrossoverHz(float hz) noexcept
     {
-        const float clamped = std::clamp(hz, 85.0f, 140.0f);
+        const float clamped = finiteClamp(hz, 85.0f, 140.0f, 110.0f);
         if (std::abs(clamped - lastScSubHz) > 3.0f)
         {
             lastScSubHz = clamped;
@@ -1534,7 +1735,7 @@ public:
     // v44.0: Cross-Track Live Mic De-Bleed Gate & Smart Idle Sleep state
     void setCrossTrackDeBleed(float amount01) noexcept
     {
-        crossTrackDeBleedAmt = std::clamp(amount01, 0.0f, 0.95f);
+        crossTrackDeBleedAmt = finiteClamp(amount01, 0.0f, 0.95f, 0.0f);
     }
     bool isIdleSleeping() const noexcept { return idleSleeping; }
 
@@ -1542,9 +1743,19 @@ public:
     void setHeadphoneCrossfeed(bool enabled, float amount01 = 0.48f) noexcept
     {
         headphoneCrossfeedEnabled = enabled;
-        headphoneCrossfeedAmt = std::clamp(amount01, 0.0f, 1.0f);
+        headphoneCrossfeedAmt = finiteClamp(amount01, 0.0f, 1.0f, 0.48f);
     }
     bool isHeadphoneCrossfeedEnabled() const noexcept { return headphoneCrossfeedEnabled; }
+
+    // v76.0 AI Nearfield Studio Monitor Virtualizer (ITD + pinna/chest crossfeed calibration)
+    void setNearfieldMonitorVirtualizer(bool enabled, float amount01 = 0.55f) noexcept
+    {
+        nearfieldVirtualizerEnabled = enabled;
+        nearfieldVirtualizerAmt = finiteClamp(amount01, 0.0f, 1.0f, 0.55f);
+        if (enabled)
+            setHeadphoneCrossfeed(true, std::clamp(0.35f + 0.45f * nearfieldVirtualizerAmt, 0.0f, 1.0f));
+    }
+    bool isNearfieldMonitorVirtualizerEnabled() const noexcept { return nearfieldVirtualizerEnabled; }
 
     void setV24Finisher(bool enabled, int lufsTargetIdx) noexcept
     {
@@ -1556,9 +1767,10 @@ public:
             return;
         }
         const int idx = std::clamp(lufsTargetIdx, 0, static_cast<int>(LoudnessTarget::Count) - 1);
-        static constexpr float kThresh[4]  = { 0.34f, 0.38f, 0.42f, 0.42f };
-        static constexpr float kExp[4]     = { -0.55f, -0.50f, -0.42f, -0.42f };
-        static constexpr float kCeilDb[4]  = { -1.0f, -1.2f, -1.5f, -1.5f }; // includes inter-sample-peak margin
+        static constexpr float kThresh[6]  = { 0.34f, 0.38f, 0.42f, 0.42f, 0.48f, 0.38f };
+        static constexpr float kExp[6]     = { -0.55f, -0.50f, -0.42f, -0.42f, -0.35f, -0.46f };
+        static constexpr float kCeilDb[6]  = { -0.85f, -1.05f, -1.5f, -1.5f, -1.5f, -1.05f }; // includes inter-sample-peak margin
+        static_assert(std::size(kThresh) == static_cast<size_t>(LoudnessTarget::Count));
         glueThresh = kThresh[idx];
         glueExp = kExp[idx];
         finisherCeilLin = std::pow(10.0f, kCeilDb[idx] / 20.0f);
@@ -1604,7 +1816,8 @@ public:
 
     void setTargetPan(float pan, float smoothingMs, bool immediate = false) noexcept
     {
-        const double rampSec = std::clamp(static_cast<double>(smoothingMs) * 0.001, 0.015, 2.5);
+        const double safeSmoothMs = std::isfinite(smoothingMs) ? static_cast<double>(smoothingMs) : 50.0;
+        const double rampSec = std::clamp(safeSmoothMs * 0.001, 0.015, 2.5);
         if (std::abs(rampSec - lastRampSec) > 0.005)
         {
             lastRampSec = rampSec;
@@ -1612,7 +1825,7 @@ public:
             panSmoothed.reset(currentSampleRate, rampSec);
             panSmoothed.setCurrentAndTargetValue(cur);
         }
-        const float target = std::clamp(pan, -1.0f, 1.0f);
+        const float target = std::isfinite(pan) ? std::clamp(pan, -1.0f, 1.0f) : 0.0f;
         if (immediate)
             panSmoothed.setCurrentAndTargetValue(target);
         else
@@ -1622,7 +1835,7 @@ public:
     void setBassMono(bool enabled, float cutoffHz) noexcept
     {
         bassMonoEnabled = enabled;
-        const float clamped = std::clamp(cutoffHz, 20.0f, 350.0f);
+        const float clamped = std::isfinite(cutoffHz) ? std::clamp(cutoffHz, 20.0f, 350.0f) : 140.0f;
         if (std::abs(clamped - lastCutoffHz) > 0.5f)
         {
             lastCutoffHz = clamped;
@@ -1639,15 +1852,18 @@ public:
                    bool hasTransportPpq,
                    double transportPpq) noexcept
     {
-        motionDepthSmoothed.setTargetValue(std::clamp(effectiveDepth01, 0.0f, 0.65f));
-        currentBpm = std::clamp(bpm, 40.0, 240.0);
-        currentBeatsPerCycle = std::max(0.25f, beatsPerCycle);
-        userPhaseOffsetRad = phaseOffsetRad;
+        const float safeDepth = std::isfinite(effectiveDepth01) ? std::clamp(effectiveDepth01, 0.0f, 0.65f) : 0.0f;
+        motionDepthSmoothed.setTargetValue(safeDepth);
+        currentBpm = std::isfinite(bpm) ? std::clamp(bpm, 40.0, 240.0) : 128.0;
+        currentBeatsPerCycle = std::isfinite(beatsPerCycle) ? std::max(0.25f, beatsPerCycle) : 4.0f;
+        userPhaseOffsetRad = std::isfinite(phaseOffsetRad) ? phaseOffsetRad : 0.0;
 
-        if (hasTransportPpq && currentBeatsPerCycle > 0.0f)
+        if (hasTransportPpq && std::isfinite(transportPpq) && currentBeatsPerCycle > 0.0f)
         {
             const double cycles = transportPpq / static_cast<double>(currentBeatsPerCycle);
             lfoPhaseRad = std::fmod(cycles * kTwoPi, kTwoPi);
+            if (lfoPhaseRad < 0.0)
+                lfoPhaseRad += kTwoPi;
         }
     }
 
@@ -1770,7 +1986,7 @@ public:
     // v47.0: High-precision 24-band (1/3-octave) real-time priority spectral sidechain inputs
     void setSpectralSidechainTargets24(const std::array<float, kNumBands24>& bands24, float strength01) noexcept
     {
-        specSidechainStrength = std::clamp(strength01, 0.0f, 1.0f);
+        specSidechainStrength = finiteClamp(strength01, 0.0f, 1.0f, 0.0f);
         hasSpectralSidechainData = true;
         hasSpectralSidechainData24 = true;
         const float cAtt = blockSlewCoeff(0.45f);
@@ -1779,7 +1995,7 @@ public:
         for (int b = 0; b < kNumBands24; ++b)
         {
             const size_t idx = static_cast<size_t>(b);
-            const float target = std::clamp(bands24[idx], 0.0f, 1.5f);
+            const float target = finiteClamp(bands24[idx], 0.0f, 1.5f, 0.0f);
             const float coeff = (target > specScBands24[idx]) ? cAtt : cRel;
             specScBands24[idx] += coeff * (target - specScBands24[idx]);
             const size_t b8 = static_cast<size_t>(broadBandFor24(b));
@@ -1843,6 +2059,25 @@ public:
             rebuildCustomChannelFirIfNeeded();
     }
 
+    void setSurgicalExcludedBands24(const std::array<bool, kNumBands24>& excluded) noexcept
+    {
+        surgicalExcludedBands24 = excluded;
+    }
+
+    bool toggleSurgicalExcludedBand24(int bandIdx) noexcept
+    {
+        if (bandIdx < 0 || bandIdx >= kNumBands24)
+            return false;
+        const size_t idx = static_cast<size_t>(bandIdx);
+        surgicalExcludedBands24[idx] = !surgicalExcludedBands24[idx];
+        return surgicalExcludedBands24[idx];
+    }
+
+    const std::array<bool, kNumBands24>& getSurgicalExcludedBands24() const noexcept
+    {
+        return surgicalExcludedBands24;
+    }
+
     // v48.0: Continuous 24-Band (1/3-Octave, Q=4.32) Surgical Dynamic Spectral Unmasking
     void setSurgicalUnmaskFull24(const std::array<float, kNumBands24>& dips24Db) noexcept
     {
@@ -1858,10 +2093,12 @@ public:
         {
             const size_t idx = static_cast<size_t>(b);
             const float f = kBand24CenterHz[idx];
+            const float rawDip = std::isfinite(dips24Db[idx]) ? dips24Db[idx] : 0.0f;
+            const float rawMask = std::isfinite(masking24Db[idx]) ? masking24Db[idx] : 0.0f;
             float targetDip = 0.0f;
             if (masterBusMode)
             {
-                targetDip = std::clamp(dips24Db[idx], -3.8f, 2.8f);
+                targetDip = std::clamp(rawDip, -3.8f, 2.8f);
             }
             else
             {
@@ -1874,10 +2111,16 @@ public:
                 const float floorRatio = hasSpectralSidechainData ? 0.15f : ((f < 180.0f) ? 0.40f : 0.35f);
                 const float dynWeight = std::clamp(floorRatio + (1.0f - floorRatio) * bandActivity, hasSpectralSidechainData ? 0.15f : 0.35f, 1.0f);
                 targetDip = separatedMasking
-                    ? combineDynamicMaskingDb(dips24Db[idx], masking24Db[idx], bandActivity)
-                    : std::clamp(dips24Db[idx] * dynWeight, -5.5f, 0.0f);
+                    ? combineDynamicMaskingDb(rawDip, rawMask, bandActivity)
+                    : std::clamp(rawDip * dynWeight, -5.5f, 0.0f);
+                if (surgicalExcludedBands24[idx])
+                    targetDip = 0.0f;
             }
-            smoothedBand24Db[idx] += blockSlewCoeff(0.14f) * (targetDip - smoothedBand24Db[idx]);
+            // Asymmetric dynamic unmasking ballistics: fast attack into cuts, frequency-adaptive musical release
+            const bool attacking = (targetDip < smoothedBand24Db[idx]);
+            const float slewRate = masterBusMode ? 0.14f
+                : (attacking ? 0.26f : (f >= 1800.0f ? 0.16f : 0.09f));
+            smoothedBand24Db[idx] += blockSlewCoeff(slewRate) * (targetDip - smoothedBand24Db[idx]);
             if (std::abs(smoothedBand24Db[idx]) > 0.06f)
                 surgBank24[idx].setPeak(currentSampleRate, f, masterBusMode ? 2.4f : 4.32f, smoothedBand24Db[idx]);
             else if (std::abs(surgBank24[idx].lastGainDb) > 0.01f)
@@ -1890,11 +2133,12 @@ public:
     {
         for (size_t i = 0; i < 3; ++i)
         {
-            const float f = std::clamp(freqsHz[i], 30.0f, 16000.0f);
+            const float f = finiteClamp(freqsHz[i], 30.0f, 16000.0f, 1000.0f);
+            const float rawDip = std::isfinite(dipsDb[i]) ? dipsDb[i] : 0.0f;
             float targetDip = 0.0f;
             if (masterBusMode)
             {
-                targetDip = std::clamp(dipsDb[i], -3.8f, 2.8f);
+                targetDip = std::clamp(rawDip, -3.8f, 2.8f);
             }
             else
             {
@@ -1906,7 +2150,7 @@ public:
                 const float bandActivity = hasSpectralSidechainData ? specDrive : roleFallback;
                 const float floorRatio = hasSpectralSidechainData ? 0.15f : ((f < 180.0f) ? 0.40f : 0.35f);
                 const float dynWeight = std::clamp(floorRatio + (1.0f - floorRatio) * bandActivity, hasSpectralSidechainData ? 0.15f : 0.35f, 1.0f);
-                targetDip = std::clamp(dipsDb[i] * dynWeight, -5.5f, 0.0f);
+                targetDip = std::clamp(rawDip * dynWeight, -5.5f, 0.0f);
             }
             smoothedSurgicalFreqHz[i] = (std::abs(smoothedSurgicalDipDb[i]) < 0.08f)
                 ? f
@@ -1934,7 +2178,8 @@ public:
                 specDrive = std::clamp(bandAct * 2.4f, 0.0f, 1.0f);
             }
             const float dynScale = (proCleanMix && (i == 1 || i == 2 || hasSpectralSidechainData)) ? (0.35f + 0.65f * specDrive) : 1.0f;
-            smoothedEqDb[i] += blockSlewCoeff(0.07f) * (std::clamp(bandDipsDb[i] * dynScale, -6.0f, 3.0f) - smoothedEqDb[i]);
+            const float safeDip = finiteClamp(bandDipsDb[i] * dynScale, -6.0f, 3.0f, 0.0f);
+            smoothedEqDb[i] += blockSlewCoeff(0.07f) * (safeDip - smoothedEqDb[i]);
             if (std::abs(smoothedEqDb[i]) > 0.06f)
                 unmaskEq[i].setPeak(currentSampleRate, kFreqs[i], kQs[i], smoothedEqDb[i]);
         }
@@ -1942,30 +2187,32 @@ public:
 
     void setResonanceTamer(float freqHz, float dipDb) noexcept
     {
-        smoothedResDipDb += blockSlewCoeff(0.20f) * (std::clamp(dipDb, -5.0f, 0.0f) - smoothedResDipDb);
+        const float safeFreq = std::isfinite(freqHz) ? freqHz : 2500.0f;
+        const float safeDip = std::isfinite(dipDb) ? std::clamp(dipDb, -5.0f, 0.0f) : 0.0f;
+        smoothedResDipDb += blockSlewCoeff(0.20f) * (safeDip - smoothedResDipDb);
         if (proCleanMix)
         {
-            const float harm2Hz = std::clamp(freqHz * 2.0f, 400.0f, 15500.0f);
-            resonanceNotch.setPeak(currentSampleRate, std::clamp(freqHz, 200.0f, 6500.0f), 2.4f, smoothedResDipDb * 0.72f);
+            const float harm2Hz = std::clamp(safeFreq * 2.0f, 400.0f, 15500.0f);
+            resonanceNotch.setPeak(currentSampleRate, std::clamp(safeFreq, 200.0f, 6500.0f), 2.4f, smoothedResDipDb * 0.72f);
             resonanceNotch2.setPeak(currentSampleRate, harm2Hz, 3.6f, smoothedResDipDb * 0.42f);
         }
         else
         {
-            resonanceNotch.setPeak(currentSampleRate, std::clamp(freqHz, 200.0f, 6500.0f), 3.2f, smoothedResDipDb);
+            resonanceNotch.setPeak(currentSampleRate, std::clamp(safeFreq, 200.0f, 6500.0f), 3.2f, smoothedResDipDb);
         }
     }
 
     void setTransientAndSaturation(float transientDrive, float satDrive, int satStyle) noexcept
     {
-        targetTransientDrive = std::clamp(transientDrive, -1.0f, 1.0f);
-        targetSatDrive = std::clamp(satDrive, 0.0f, 1.0f);
+        targetTransientDrive = std::isfinite(transientDrive) ? std::clamp(transientDrive, -1.0f, 1.0f) : 0.0f;
+        targetSatDrive = std::isfinite(satDrive) ? std::clamp(satDrive, 0.0f, 1.0f) : 0.0f;
         targetSatStyle = std::clamp(satStyle, 0, 2);
     }
 
     void setWidthAndDepth(float width, float depth, bool immediate = false) noexcept
     {
-        const float clampedWidth = std::clamp(width, 0.0f, 1.8f);
-        const float clampedDepth = std::clamp(depth, 0.0f, 1.0f);
+        const float clampedWidth = std::isfinite(width) ? std::clamp(width, 0.0f, 1.8f) : 1.0f;
+        const float clampedDepth = std::isfinite(depth) ? std::clamp(depth, 0.0f, 1.0f) : 0.0f;
         if (immediate)
         {
             widthSmoothed.setCurrentAndTargetValue(clampedWidth);
@@ -1981,11 +2228,15 @@ public:
 
     void setSidechainTarget(float kickEnv, float kickStrength, float leadEnv, float leadStrength) noexcept
     {
-        lastKickEnvForVerb = std::clamp(kickEnv, 0.0f, 1.5f);
-        targetKickEnv = std::clamp(kickEnv * 2.5f, 0.0f, 1.0f);
-        targetLeadEnv = std::clamp(leadEnv * 2.2f, 0.0f, 1.0f);
-        const float kickTrig = std::clamp(kickEnv * 2.8f, 0.0f, 1.0f) * std::clamp(kickStrength, 0.0f, 1.0f);
-        const float leadTrig = std::clamp(leadEnv * 2.2f, 0.0f, 1.0f) * std::clamp(leadStrength, 0.0f, 1.0f);
+        const float safeKick = std::isfinite(kickEnv) ? kickEnv : 0.0f;
+        const float safeLead = std::isfinite(leadEnv) ? leadEnv : 0.0f;
+        const float safeKickStr = finiteClamp(kickStrength, 0.0f, 1.0f, 0.0f);
+        const float safeLeadStr = finiteClamp(leadStrength, 0.0f, 1.0f, 0.0f);
+        lastKickEnvForVerb = std::clamp(safeKick, 0.0f, 1.5f);
+        targetKickEnv = std::clamp(safeKick * 2.5f, 0.0f, 1.0f);
+        targetLeadEnv = std::clamp(safeLead * 2.2f, 0.0f, 1.0f);
+        const float kickTrig = std::clamp(safeKick * 2.8f, 0.0f, 1.0f) * safeKickStr;
+        const float leadTrig = std::clamp(safeLead * 2.2f, 0.0f, 1.0f) * safeLeadStr;
         if (proCleanMix)
         {
             const float midMaskTrig = std::clamp(std::max(specSidechainEnv[3], specSidechainEnv[4]) * 2.2f, 0.0f, 1.0f) * specSidechainStrength;
@@ -2032,12 +2283,14 @@ public:
 
     void setSnarePocketEnv(float snareEnv, float strength) noexcept
     {
-        snarePocketTrig = std::clamp(snareEnv * 2.4f, 0.0f, 1.0f) * std::clamp(strength, 0.0f, 1.0f);
+        const float safeSnare = std::isfinite(snareEnv) ? snareEnv : 0.0f;
+        const float safeStr = finiteClamp(strength, 0.0f, 1.0f, 0.0f);
+        snarePocketTrig = std::clamp(safeSnare * 2.4f, 0.0f, 1.0f) * safeStr;
     }
 
     void setAutoGainDb(float gainDb, bool immediate = false) noexcept
     {
-        const float clamped = std::clamp(gainDb, -10.5f, 10.5f);
+        const float clamped = std::isfinite(gainDb) ? std::clamp(gainDb, -10.5f, 10.5f) : 0.0f;
         const float gain = std::pow(10.0f, clamped / 20.0f);
         if (immediate)
             autoGainSmoothed.setCurrentAndTargetValue(gain);
@@ -2046,7 +2299,7 @@ public:
     }
 
     void setMonoCheck(bool enabled) noexcept { monoCheckEnabled = enabled; }
-    void setMix(float mix01) noexcept { mixSmoothed.setTargetValue(std::clamp(mix01, 0.0f, 1.0f)); }
+    void setMix(float mix01) noexcept { mixSmoothed.setTargetValue(std::isfinite(mix01) ? std::clamp(mix01, 0.0f, 1.0f) : 1.0f); }
 
     float getCurrentPan() const noexcept { return lastInstantPan; }
 #if defined(AIAUTOPAN_TEST_ACCESS)
@@ -2262,6 +2515,14 @@ private:
         float* dynLaW1 = (dynLaBuf.getNumChannels() >= 4) ? dynLaBuf.getWritePointer(1) : nullptr;
         float* dynLaD0 = (dynLaBuf.getNumChannels() >= 4) ? dynLaBuf.getWritePointer(2) : nullptr;
         float* dynLaD1 = (dynLaBuf.getNumChannels() >= 4) ? dynLaBuf.getWritePointer(3) : nullptr;
+
+        if (inputDeClipEnabled && !masterBusMode && !levelPanOnly && !aiBypassed
+            && bypassMixSmoothed.getTargetValue() < 0.5f && mixSmoothed.getTargetValue() > 0.99f)
+        {
+            reconstructClippedPeaks(left, numSamples);
+            if (right != left)
+                reconstructClippedPeaks(right, numSamples);
+        }
 
         for (int i = 0; i < numSamples; ++i)
         {
@@ -2631,6 +2892,12 @@ private:
                     r = rPreSurg + surgTransProtect * (r - rPreSurg);
                 }
             }
+            if (!masterBusMode)
+            {
+                for (size_t k = 0; k < kMaxPairwiseScRules; ++k)
+                    if (smoothedPairwiseScDbBank[k] < -0.08f)
+                        pairwiseScEqBank[k].processStereo(l, r);
+            }
 
             // 1b. v12.0/v46.0/v51.0 Channel 6-Band Pocket EQ (hybrid precision: IIR for <200Hz zero pre-ringing + 65-Tap Custom Linear-Phase FIR >=400Hz)
             const bool useLinChEq = (!masterBusMode && linearPhaseChannelMode);
@@ -2681,6 +2948,15 @@ private:
                         noteClashNotch[static_cast<size_t>(h)].processStereo(l, r);
                 }
             }
+
+            // 2-hum/room. v72.0 AI Mains Hum (50/60 Hz) & Boxy Room-Mode Cleanup
+            if (smoothedHumDipDb < -0.10f && humTargetHz > 0.0f)
+            {
+                humNotch[0].processStereo(l, r);
+                humNotch[1].processStereo(l, r);
+            }
+            if (smoothedRoomModeDipDb < -0.08f && roomModeTargetHz > 0.0f)
+                roomModeNotch.processStereo(l, r);
 
             // 2c. v12.0 / v29.6 / v31.2 Intelligent AI Adaptive Channel Compressor (70% Linked / 30% Dual-Mono + 120 Hz SC HPF)
             if (proCleanMix && bassMonoEnabled && !masterBusMode)
@@ -2865,6 +3141,25 @@ private:
                 const float shapedGain = std::clamp(1.0f + targetTransientDrive * trans * 2.8f, 0.55f, 1.75f);
                 l *= shapedGain;
                 r *= shapedGain;
+            }
+
+            // 3a. v72.0 Per-Track Transient vs. Tonal Split Processing
+            if (std::abs(targetTransientBrightDb) > 0.08f || std::abs(targetTonalBodyTiltDb) > 0.08f)
+            {
+                const float det = std::max(std::abs(l), std::abs(r));
+                ttFastEnv += ((det > ttFastEnv) ? fastAtt : fastRel) * (det - ttFastEnv);
+                ttSlowEnv += ((det > ttSlowEnv) ? slowAtt : slowRel) * (det - ttSlowEnv);
+                const float transWeight = std::clamp((ttFastEnv - ttSlowEnv) / std::max(1e-4f, ttFastEnv + 1e-4f) * 3.0f, 0.0f, 1.0f);
+                const float sustainWeight = 1.0f - transWeight;
+                const float lpCoeff = std::clamp(2.0f * 3.14159265f * 2600.0f / static_cast<float>(std::max(8000.0, currentSampleRate)), 0.01f, 0.65f);
+                ttSplitLpL += lpCoeff * (l - ttSplitLpL);
+                ttSplitLpR += lpCoeff * (r - ttSplitLpR);
+                const float hiL = l - ttSplitLpL;
+                const float hiR = r - ttSplitLpR;
+                const float transHiLinear = std::pow(10.0f, (targetTransientBrightDb * transWeight) / 20.0f);
+                const float tonalLoLinear = std::pow(10.0f, (targetTonalBodyTiltDb * sustainWeight) / 20.0f);
+                l = ttSplitLpL * tonalLoLinear + hiL * transHiLinear;
+                r = ttSplitLpR * tonalLoLinear + hiR * transHiLinear;
             }
 
                 // 3b. v8.0/v30.1 AI Parallel "NY Punch" Compression (Analog mode only; Clean mode preserves transients)
@@ -3931,8 +4226,8 @@ private:
             }
         }
 
-        // v46.0: Post-Limiter Monitoring Section (Translation EQ + Mono Check + Crossfeed — NEVER baked into offline renders!)
-        if (!offlineRenderMode)
+        // v46.0: Post-Limiter Monitoring Section (Translation EQ + Mono Check + Crossfeed — NEVER baked into offline renders or active during AI Bypass!)
+        if (!offlineRenderMode && !aiBypassed)
         {
             if (currentMonitorMode > 0)
             {
@@ -3964,8 +4259,8 @@ private:
             }
         }
 
-        // v45.0: Post-Limiter Headphone Crossfeed & Virtual Nearfield Monitors (NEVER printed into offline bounces!)
-        if (headphoneCrossfeedEnabled && headphoneCrossfeedAmt > 0.01f && !offlineRenderMode && !monoCheckEnabled)
+        // v45.0: Post-Limiter Headphone Crossfeed & Virtual Nearfield Monitors (NEVER printed into offline bounces or active during AI Bypass!)
+        if (headphoneCrossfeedEnabled && headphoneCrossfeedAmt > 0.01f && !offlineRenderMode && !monoCheckEnabled && !aiBypassed)
         {
             const float cfFeed = 0.28f * headphoneCrossfeedAmt;
             const float dryKeep = 1.0f - 0.12f * headphoneCrossfeedAmt;
@@ -4043,6 +4338,18 @@ private:
     float lastSidechainGrDb = 0.0f;
 
     float targetTransientDrive = 0.0f;
+    float targetTransientBrightDb = 0.0f;
+    float targetTonalBodyTiltDb = 0.0f;
+    float ttSplitLpL = 0.0f;
+    float ttSplitLpR = 0.0f;
+    float ttFastEnv = 0.0f;
+    float ttSlowEnv = 0.0f;
+    std::array<StereoBiquad, 2> humNotch {};
+    StereoBiquad roomModeNotch {};
+    float humTargetHz = 0.0f;
+    float smoothedHumDipDb = 0.0f;
+    float roomModeTargetHz = 0.0f;
+    float smoothedRoomModeDipDb = 0.0f;
     float targetSatDrive = 0.0f;
     int targetSatStyle = 1;
     float fastEnv = 0.0f;
@@ -4380,8 +4687,11 @@ private:
 
     // v42.0 24-Band (1/3-Octave) Surgical Dynamic Spectral Unmasking state
     std::array<StereoBiquad, 3> surgicalNotch24 {};
+    std::array<StereoBiquad, kMaxPairwiseScRules> pairwiseScEqBank {};
+    std::array<float, kMaxPairwiseScRules> smoothedPairwiseScDbBank {};
     std::array<float, 3> smoothedSurgicalFreqHz { 250.0f, 1250.0f, 3200.0f };
     std::array<float, 3> smoothedSurgicalDipDb { 0.0f, 0.0f, 0.0f };
+    std::array<bool, kNumBands24> surgicalExcludedBands24 {};
     float targetKickEnv = 0.0f;
     float targetLeadEnv = 0.0f;
 
@@ -4557,6 +4867,8 @@ private:
     // v45.0 Headphone Crossfeed & Virtual Studio Monitor state
     static constexpr int kCrossfeedBufLen = 128;
     bool headphoneCrossfeedEnabled = false;
+    bool nearfieldVirtualizerEnabled = false;
+    float nearfieldVirtualizerAmt = 0.55f;
     float headphoneCrossfeedAmt = 0.48f;
     float crossfeedLpCoeff = 0.09f;
     int crossfeedDelaySamples = 12;

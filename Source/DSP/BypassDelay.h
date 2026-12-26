@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <vector>
@@ -12,17 +13,21 @@ class BypassDelay
 public:
     void prepare(int maximumDelay)
     {
-        history.assign(static_cast<size_t>(maximumDelay) + 1, {});
+        const int clampedMax = std::max(0, maximumDelay);
+        history.assign(static_cast<size_t>(clampedMax) + 1, {});
         writePosition = 0;
     }
 
     void process(float* left, float* right, int samples, int delay, bool replace) noexcept
     {
         const auto capacity = history.size();
+        if (left == nullptr || right == nullptr || samples <= 0 || capacity == 0)
+            return;
+        const size_t clampedDelay = std::min(static_cast<size_t>(std::max(0, delay)), capacity - 1);
         for (int i = 0; i < samples; ++i)
         {
             history[writePosition] = { left[i], right[i] };
-            const auto readPosition = (writePosition + capacity - static_cast<size_t>(delay)) % capacity;
+            const auto readPosition = (writePosition + capacity - clampedDelay) % capacity;
             if (replace)
             {
                 left[i] = history[readPosition][0];

@@ -74,11 +74,13 @@ inline const char* getMixSectionName(MixSection s) noexcept
 
 enum class LoudnessTarget : int
 {
-    ClubPA = 0,     // -7.0 LUFS
-    SoundCloud = 1, // -11.0 LUFS
-    Streaming = 2,  // -14.0 LUFS
+    ClubPA = 0,      // -7.0 LUFS
+    SoundCloud = 1,  // -11.0 LUFS
+    Streaming = 2,   // -14.0 LUFS
     OnlineVideo = 3, // -16.0 LUFS; general web-video starting point
-    Count = 4
+    Broadcast = 4,   // -23.0 LUFS; EBU R128 / ITU-R BS.1770 broadcast
+    VinylMaster = 5, // -9.0 LUFS; vinyl-safe master with tight low-end mono
+    Count = 6
 };
 
 inline const char* getMixIntentName(int intent) noexcept
@@ -194,11 +196,13 @@ inline float getLoudnessTargetLufs(LoudnessTarget t) noexcept
 {
     switch (t)
     {
-        case LoudnessTarget::ClubPA:     return -7.0f;
-        case LoudnessTarget::SoundCloud: return -11.0f;
-        case LoudnessTarget::Streaming:  return -14.0f;
+        case LoudnessTarget::ClubPA:      return -7.0f;
+        case LoudnessTarget::SoundCloud:  return -11.0f;
+        case LoudnessTarget::Streaming:   return -14.0f;
         case LoudnessTarget::OnlineVideo: return -16.0f;
-        default:                         return -11.0f;
+        case LoudnessTarget::Broadcast:   return -23.0f;
+        case LoudnessTarget::VinylMaster: return -9.0f;
+        default:                          return -11.0f;
     }
 }
 
@@ -210,6 +214,8 @@ inline float getLoudnessTargetTruePeakDbTp(LoudnessTarget t) noexcept
         case LoudnessTarget::SoundCloud:  return -1.0f;
         case LoudnessTarget::Streaming:   return -1.0f;
         case LoudnessTarget::OnlineVideo: return -1.0f;
+        case LoudnessTarget::Broadcast:   return -1.0f;
+        case LoudnessTarget::VinylMaster: return -1.0f;
         default:                          return -1.0f;
     }
 }
@@ -435,6 +441,7 @@ struct AudioFeatures
     float fundamentalHz = 0.0f;      // Dominant pitched fundamental (32..1000 Hz)
     int midiNote = -1;               // Nearest MIDI note (-1 if unpitched)
     float lowBandPhaseSign = 1.0f;   // Low-frequency polarity signature for Kick/Sub alignment
+    float lowPulseRatio = 0.0f;      // Peak/mean hop RMS of low-dominant audio over ~1 s (0 = no evidence yet)
     bool isActive = false;
 };
 
@@ -449,6 +456,14 @@ struct ClassificationResult
     {
         return confidence < minConfidence || margin < minMargin;
     }
+};
+
+struct RoleTasteNudge
+{
+    float gainDb = 0.0f;         // [-2.0 .. +2.0 dB]
+    float widthScale = 1.0f;     // [0.85 .. 1.15]
+    float brightnessDb = 0.0f;   // [-1.5 .. +1.5 dB]
+    int observationCount = 0;
 };
 
 } // namespace aiautopan

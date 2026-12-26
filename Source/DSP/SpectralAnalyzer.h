@@ -101,7 +101,7 @@ public:
 
     void reset(double newSampleRate)
     {
-        sampleRate = (newSampleRate > 8000.0) ? newSampleRate : 44100.0;
+        sampleRate = (std::isfinite(newSampleRate) && newSampleRate >= 8000.0) ? newSampleRate : 44100.0;
         fifoIndex = 0;
         hopCounter = 0;
         fifo.fill(0.0f);
@@ -140,6 +140,12 @@ public:
         band3SumSqR.fill(0.0f);
         band3SumLR.fill(0.0f);
         precomputeKWeightCoeffs();
+
+        pulseRingLength = std::clamp(static_cast<int>(std::round(sampleRate / static_cast<double>(kHopSize))),
+                                     16, kPulseRingCapacity);
+        pulseHopRms.fill(-1.0f);
+        pulseRingWrite = 0;
+        pulseRingFilled = 0;
 
         smoothed = AudioFeatures{};
         precomputeBandBins();
@@ -548,6 +554,31 @@ private:
                 std::memory_order_relaxed);
         }
 
+        // Kick-vs-sustained-bass envelope evidence: unsmoothed hop RMS of low-dominant hops over the last ~1 s.
+        // A pulsed kick decays between hits (high peak/mean); a held sub or bass line stays near its mean.
+        const bool lowActiveHop = frameActive && (bands[0] + bands[1]) >= 0.35f;
+        pulseHopRms[static_cast<size_t>(pulseRingWrite)] = lowActiveHop ? rms : -1.0f;
+        pulseRingWrite = (pulseRingWrite + 1) % pulseRingLength;
+        pulseRingFilled = std::min(pulseRingFilled + 1, pulseRingLength);
+        int pulseLowHops = 0;
+        float pulseRmsSum = 0.0f;
+        float pulseRmsPeak = 0.0f;
+        for (int i = 0; i < pulseRingFilled; ++i)
+        {
+            const float hopRms = pulseHopRms[static_cast<size_t>(i)];
+            if (hopRms < 0.0f)
+                continue;
+            ++pulseLowHops;
+            pulseRmsSum += hopRms;
+            pulseRmsPeak = std::max(pulseRmsPeak, hopRms);
+        }
+        if (pulseLowHops >= std::max(4, pulseRingLength / 4) && pulseRmsSum > 1.0e-9f)
+        {
+            const float ratio = std::clamp(pulseRmsPeak * static_cast<float>(pulseLowHops) / pulseRmsSum, 1.0f, 20.0f);
+            smoothed.lowPulseRatio = smoothed.lowPulseRatio <= 0.0f
+                ? ratio : smoothed.lowPulseRatio + 0.05f * (ratio - smoothed.lowPulseRatio);
+        }
+
         std::array<float, kNumBands24> bands24Inst {};
         for (int b = 0; b < kNumBands24; ++b)
         {
@@ -772,6 +803,11 @@ private:
 
     int fifoIndex = 0;
     int hopCounter = 0;
+    static constexpr int kPulseRingCapacity = 512; // ~1 s of 512-sample hops up to 256 kHz
+    std::array<float, kPulseRingCapacity> pulseHopRms {};
+    int pulseRingLength = 86;
+    int pulseRingWrite = 0;
+    int pulseRingFilled = 0;
     float sumSqL = 0.0f;
     float sumSqR = 0.0f;
     float sumLR = 0.0f;

@@ -592,6 +592,23 @@ int main(int argc, char* argv[])
             && verifyRecordingWriterFailures() && verifyOfflineRegression() ? 0 : 1;
     if (!verifyAnalysisMeter())
         return 1;
+    MixTrackSnapshot vocalVariantTrack;
+    vocalVariantTrack.role = InstrumentRole::VocalLead;
+    vocalVariantTrack.roleConfidence = 0.9f;
+    MixTrackSnapshot instrumentalVariantTrack;
+    instrumentalVariantTrack.role = InstrumentRole::ElectricGuitar;
+    instrumentalVariantTrack.roleConfidence = 0.9f;
+    if (!isConfidentVocalMixStem(vocalVariantTrack)
+        || includeStemInMixVariant(vocalVariantTrack, BatchMixVariant::Instrumental)
+        || !includeStemInMixVariant(vocalVariantTrack, BatchMixVariant::Acapella)
+        || !includeStemInMixVariant(vocalVariantTrack, BatchMixVariant::VocalUp)
+        || includeStemInMixVariant(instrumentalVariantTrack, BatchMixVariant::Acapella)
+        || !includeStemInMixVariant(instrumentalVariantTrack, BatchMixVariant::Instrumental)
+        || !includeStemInMixVariant(instrumentalVariantTrack, BatchMixVariant::VocalUp))
+    {
+        std::cerr << "FAIL: alternate mix role selection\n";
+        return 1;
+    }
     if (argc > 1 && std::string(argv[1]) == "--verify-analysis-meter")
         return 0;
     std::vector<MixTrackSnapshot> dropMix = {

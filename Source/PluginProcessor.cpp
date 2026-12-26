@@ -4,6 +4,7 @@
 #include "DSP/StandaloneTransport.h"
 #include "DSP/CheckedRecordingWriter.h"
 #include "AI/DirectiveTargetLimits.h"
+#include "AI/BatchReportJson.h"
 #include <filesystem>
 #include <bit>
 #include <charconv>
@@ -418,6 +419,10 @@ AIAutoPanAudioProcessor::AIAutoPanAudioProcessor()
         kw.store(0.0f, std::memory_order_relaxed);
 
     loadLearnedRoleCorrections();
+    {
+        const std::lock_guard<std::mutex> tasteLock(personalMixTasteMutex);
+        personalMixTaste.loadFromFile();
+    }
     classifier.setLearnedCorrections(&roleCorrections);
 
     initGlobalSyncBindings();
@@ -475,6 +480,14 @@ void AIAutoPanAudioProcessor::loadLearnedRoleCorrections()
     const auto text = file.loadFileAsString().toStdString();
     std::lock_guard<std::mutex> lock(roleCorrectionMutex);
     roleCorrections = aiautopan::RoleCorrectionStore::parse(text);
+    const auto onnxFile = juce::File::getSpecialLocation(juce::File::userDocumentsDirectory)
+        .getChildFile("SmartassVST").getChildFile("Models").getChildFile("role_classifier.onnx");
+    if (onnxFile.existsAsFile())
+        onnxRoleClassifier.loadModel(onnxFile.getFullPathName().toStdString());
+    const auto regFile = juce::File::getSpecialLocation(juce::File::userDocumentsDirectory)
+        .getChildFile("SmartassVST").getChildFile("Models").getChildFile("mix_regressor.onnx");
+    if (regFile.existsAsFile())
+        onnxMixRegressor.loadModel(regFile.getFullPathName().toStdString());
    #endif
 }
 
@@ -526,6 +539,22 @@ size_t AIAutoPanAudioProcessor::getLearnedRoleCorrectionCount() const
 {
     std::lock_guard<std::mutex> lock(roleCorrectionMutex);
     return roleCorrections.size();
+}
+
+void AIAutoPanAudioProcessor::resetPersonalMixTaste()
+{
+    const std::lock_guard<std::mutex> lock(personalMixTasteMutex);
+    personalMixTaste.clear();
+    personalMixTaste.saveToFile();
+}
+
+bool AIAutoPanAudioProcessor::hasPersonalMixTaste() const
+{
+    const std::lock_guard<std::mutex> lock(personalMixTasteMutex);
+    for (int g = 0; g < aiautopan::PersonalMixTasteStore::kGenreCount; ++g)
+        if (personalMixTaste.getNudge(static_cast<aiautopan::GenreProfile>(g)).observationCount > 0)
+            return true;
+    return false;
 }
 
 std::shared_ptr<const aiautopan::RoleCorrectionStore> AIAutoPanAudioProcessor::snapshotLearnedRoleCorrections() const
@@ -951,7 +980,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout AIAutoPanAudioProcessor::cre
     params.push_back(std::make_unique<juce::AudioParameterChoice>(
         juce::ParameterID("lufsTarget", 1),
         "LUFS Target",
-        juce::StringArray { "Club -7 LUFS", "SC -11 LUFS", "Stream -14 LUFS", "Web Video -16 LUFS" },
+        juce::StringArray { "Club -7 LUFS", "SC -11 LUFS", "Stream -14 LUFS", "Web Video -16 LUFS", "Broadcast -23 LUFS", "Vinyl -9 LUFS" },
         0));
 
     params.push_back(std::make_unique<juce::AudioParameterBool>(
@@ -1252,6 +1281,8 @@ bool AIAutoPanAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts)
 
 void AIAutoPanAudioProcessor::processBlockBypassed(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
 {
+    if (buffer.getNumSamples() <= 0)
+        return;
     BlockBudgetMeter budget(atomicLastBlockBudgetPercent, buffer.getNumSamples(), currentHostSampleRate);
     atomicLastBlockWasBypassed.store(true, std::memory_order_relaxed);
     atomicLastBlockWasOffline.store(isNonRealtime(), std::memory_order_relaxed);
@@ -1537,6 +1568,8 @@ void AIAutoPanAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juc
             leadEnv = std::max(leadEnv, snareEnv * 0.45f);
         std::array<float, aiautopan::kNumBands24> specMaskBands24 {};
         mixBus.readSpectralSidechain24(instanceId, selfPriAudio, specMaskBands24);
+        for (size_t b = 0; b < static_cast<size_t>(aiautopan::kNumBands24); ++b)
+            specMaskBands24[b] = std::max(specMaskBands24[b], atomicPairwiseSidechain24[b].load(std::memory_order_relaxed));
         if (extScPeak > 0.0025f)
         {
             kickEnv = std::max(kickEnv, extScPeak);
@@ -1762,7 +1795,23 @@ void AIAutoPanAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juc
             const auto epochAfter = atomicPreviewServoEpoch.load(std::memory_order_acquire);
             servoDb = epochBefore == appliedPreviewEpoch && epochAfter == epochBefore ? previewServo : 0.0f;
         }
-        panProcessor.setAutoMasterDynamic(atomicAmSectionIdx.load(std::memory_order_relaxed), servoDb);
+        float sectionLufsOffsetDb = 0.0f;
+        if (hasPpq)
+        {
+            const auto tl = getSectionTimeline();
+            if (tl.enabled)
+            {
+                for (uint32_t s = 0; s < tl.count; ++s)
+                {
+                    if (ppq >= tl.sections[s].startPpq && ppq < tl.sections[s].endPpq)
+                    {
+                        sectionLufsOffsetDb = tl.sections[s].lufsOffsetDb;
+                        break;
+                    }
+                }
+            }
+        }
+        panProcessor.setAutoMasterDynamic(atomicAmSectionIdx.load(std::memory_order_relaxed), servoDb, sectionLufsOffsetDb);
         panProcessor.setLeadPocketCenterHz(atomicLeadPocketCenterHz.load(std::memory_order_relaxed));
         panProcessor.setMasterGlueLowHz(atomicMasterGlueLowHz.load(std::memory_order_relaxed));
         panProcessor.setPhaseAlignment(atomicPhaseInvert.load(std::memory_order_relaxed),
@@ -1830,6 +1879,11 @@ void AIAutoPanAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juc
         panProcessor.setV14NoteClashFix(
             atomicNoteClashHz.load(std::memory_order_relaxed),
             atomicNoteClashNotchDb.load(std::memory_order_relaxed));
+        panProcessor.setHumAndRoomCleanup(
+            atomicHumDetectHz.load(std::memory_order_relaxed),
+            atomicHumNotchDb.load(std::memory_order_relaxed),
+            atomicRoomModeHz.load(std::memory_order_relaxed),
+            atomicRoomModeDipDb.load(std::memory_order_relaxed));
         const bool mixHeadroomAudio = apvts.getRawParameterValue("mixHeadroom")->load() > 0.5f;
         panProcessor.setV14MixHeadroom(mixHeadroomAudio);
         panProcessor.setV15StudioSuite(
@@ -1864,11 +1918,23 @@ void AIAutoPanAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juc
         panProcessor.setSpectralSidechainTargets24(specMaskBands24, scAmtAudio);
         panProcessor.setSurgicalUnmaskFull24(unmask24Dips, masking24Dips,
                                              atomicSeparatedMasking24.load(std::memory_order_relaxed));
+        {
+            std::array<float, aiautopan::AutoPanProcessor::kMaxPairwiseScRules> pairHz {}, pairQ {}, pairGr {};
+            for (size_t k = 0; k < aiautopan::AutoPanProcessor::kMaxPairwiseScRules; ++k)
+            {
+                pairHz[k] = atomicPairwiseScCenterHz[k].load(std::memory_order_relaxed);
+                pairQ[k] = atomicPairwiseScQ[k].load(std::memory_order_relaxed);
+                pairGr[k] = atomicPairwiseScGrDb[k].load(std::memory_order_relaxed);
+            }
+            panProcessor.setBandLimitedPairwiseSidechainBank(pairHz, pairQ, pairGr);
+        }
         panProcessor.setResonanceTamer(atomicResFreqHz.load(std::memory_order_relaxed),
                                        atomicResDipDb.load(std::memory_order_relaxed));
         panProcessor.setTransientAndSaturation(atomicTransientDrive.load(std::memory_order_relaxed),
                                                atomicSatDrive.load(std::memory_order_relaxed),
                                                atomicSatStyle.load(std::memory_order_relaxed));
+        panProcessor.setTransientTonalSplit(atomicTransientBrightDb.load(std::memory_order_relaxed),
+                                            atomicTonalBodyTiltDb.load(std::memory_order_relaxed));
         panProcessor.setSidechainTarget(kickEnv,
                                         isKick ? 0.0f : atomicKickDuckStrength.load(std::memory_order_relaxed),
                                         leadEnv,
@@ -2045,7 +2111,9 @@ void AIAutoPanAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juc
                         {
                             const float original = source->original.getSample(channel, pos);
                             const float encoded = source->encoded.getSample(channel, pos);
-                            const float preview = (original + codecAuditionEncodedMix * (encoded - original)) * envelope;
+                            const float preview = (mode == 3)
+                                ? ((original - encoded) * envelope)
+                                : ((original + codecAuditionEncodedMix * (encoded - original)) * envelope);
                             auto& output = channel == 0 ? left[i] : right[i];
                             output += codecAuditionFade * (preview - output);
                         }
@@ -2374,10 +2442,31 @@ void AIAutoPanAudioProcessor::timerCallback()
         currentName = trackName;
     }
     const std::string currentNameUtf8 = currentName.toStdString();
+    const size_t temporalSlot = temporalRoleHistoryIndex;
+    const float lowBandShare = features.bandEnergies[0] + features.bandEnergies[1];
+    const bool lowActive = features.isActive && features.rmsDb > -65.0f && lowBandShare >= 0.35f;
+    temporalLowActiveHistory[temporalSlot] = lowActive ? 1 : 0;
+    temporalPulseHistory[temporalSlot] = lowActive ? features.lowPulseRatio : 0.0f;
+    temporalRoleHistoryIndex = (temporalSlot + 1) % temporalLowActiveHistory.size();
+    temporalRoleHistoryFrames = std::min(temporalRoleHistoryFrames + 1, temporalLowActiveHistory.size());
+    int temporalPulseFrames = 0;
+    float temporalPulseSum = 0.0f;
+    for (size_t frame = 0; frame < temporalRoleHistoryFrames; ++frame)
+    {
+        if (temporalLowActiveHistory[frame] != 0 && temporalPulseHistory[frame] > 0.0f)
+        {
+            ++temporalPulseFrames;
+            temporalPulseSum += temporalPulseHistory[frame];
+        }
+    }
+    const auto temporalEvidence = aiautopan::makeTemporalRoleEvidence(
+        temporalPulseFrames > 0 ? temporalPulseSum / static_cast<float>(temporalPulseFrames) : 0.0f,
+        temporalPulseFrames);
     aiautopan::ClassificationResult classification;
     {
         std::lock_guard<std::mutex> roleLock(roleCorrectionMutex);
-        classification = classifier.classify(features, currentNameUtf8);
+        classification = classifier.classify(features, currentNameUtf8, &temporalEvidence);
+        onnxRoleClassifier.blendWithHeuristic(features, classification, 0.65f, currentNameUtf8);
         if (features.isActive && features.rmsDb > -50.0f)
         {
             lastRoleFeatures = aiautopan::InstrumentClassifier::extractFeatureVector(features);
@@ -2940,6 +3029,28 @@ void AIAutoPanAudioProcessor::timerCallback()
     }
 
     // v45.0 / v61.0: Section-Aware Scene Morphing with ~480ms transition hysteresis (0=Drop, 1=Breakdown, 2=Buildup)
+    if (features.isActive && features.rmsDb > -60.0f)
+    {
+        aiautopan::TemporalSectionFrame sf;
+        sf.rmsDb = features.rmsDb;
+        sf.lowBandShare = features.bandEnergies[0] + features.bandEnergies[1];
+        sf.highBandShare = features.bandEnergies[5] + features.bandEnergies[6] + features.bandEnergies[7];
+        sf.transientDensity = features.transientRatio;
+        temporalSectionHistory[temporalSectionHistoryIndex] = sf;
+        temporalSectionHistoryIndex = (temporalSectionHistoryIndex + 1) % temporalSectionHistory.size();
+        temporalSectionHistoryCount = std::min(temporalSectionHistoryCount + 1, temporalSectionHistory.size());
+        if (temporalSectionHistoryCount >= 4)
+        {
+            const float avgRefDb = (cachedMasterSummary.rmsDb > -60.0f) ? cachedMasterSummary.rmsDb : -14.0f;
+            lastTemporalSection = aiautopan::classifySectionWithTemporalContext(
+                temporalSectionHistory.data(),
+                static_cast<int>(temporalSectionHistoryCount),
+                avgRefDb,
+                lastTemporalSection);
+            if (solverOut.detectedSection == aiautopan::MixSection::Idle)
+                solverOut.detectedSection = lastTemporalSection;
+        }
+    }
     const bool sectionMorphOn = apvts.getRawParameterValue("sectionSceneMorph")->load() > 0.5f;
     const float sectionTransitionMs = apvts.getRawParameterValue("sectionTransitionMs")->load(std::memory_order_relaxed);
     const float sectionSmoothing = 1.0f - std::exp(-1000.0f / (kAnalysisTimerRateHz * sectionTransitionMs));
@@ -3412,6 +3523,65 @@ void AIAutoPanAudioProcessor::timerCallback()
     }
     atomicSeparatedMasking24.store(!useDirectedUnmask || hasMasterSeparatedMasking24,
                                    std::memory_order_relaxed);
+    // Per-pair TrackMaskingRule real-time sidechain envelope projection (lock-free read in processBlock)
+    {
+        std::array<float, aiautopan::kNumBands24> pairBoost24 {};
+        std::array<float, aiautopan::AutoPanProcessor::kMaxPairwiseScRules> pairBankHz { 1000.0f, 1000.0f, 1000.0f, 1000.0f };
+        std::array<float, aiautopan::AutoPanProcessor::kMaxPairwiseScRules> pairBankQ { 1.2f, 1.2f, 1.2f, 1.2f };
+        std::array<float, aiautopan::AutoPanProcessor::kMaxPairwiseScRules> pairBankGrDb {};
+        size_t pairBankCount = 0;
+        std::vector<aiautopan::TrackMaskingRule> rulesCopy;
+        {
+            const std::lock_guard<std::mutex> rulesLock(trackMaskingRulesMutex);
+            rulesCopy = trackMaskingRules;
+        }
+        for (const auto& rule : rulesCopy)
+        {
+            if (rule.yieldingTrackId != instanceId || !aiautopan::isValidTrackMaskingRule(rule))
+                continue;
+            for (const auto& pri : allTracks)
+            {
+                if (pri.instanceId != rule.priorityTrackId || !pri.isActive)
+                    continue;
+                double bandShare = 0.0;
+                for (size_t b24 = 0; b24 < static_cast<size_t>(aiautopan::kNumBands24); ++b24)
+                {
+                    const float fc = aiautopan::kBand24CenterHz[b24];
+                    if (fc >= rule.minFrequencyHz && fc <= rule.maxFrequencyHz)
+                        bandShare += pri.bands24[b24];
+                }
+                const float priBandDb = pri.rmsDb + 10.0f * std::log10(std::max(1.0e-4f, static_cast<float>(bandShare)));
+                const float grDb = aiautopan::computePairwiseDynamicSidechainGainDb(rule, priBandDb);
+                if (grDb < -0.05f)
+                {
+                    if (pairBankCount < aiautopan::AutoPanProcessor::kMaxPairwiseScRules)
+                    {
+                        pairBankGrDb[pairBankCount] = grDb;
+                        pairBankHz[pairBankCount] = std::sqrt(std::max(20.0f, rule.minFrequencyHz) * std::max(25.0f, rule.maxFrequencyHz));
+                        const float octaves = std::max(0.35f, std::log2(std::max(1.1f, rule.maxFrequencyHz / std::max(20.0f, rule.minFrequencyHz))));
+                        pairBankQ[pairBankCount] = std::clamp(1.414f / octaves, 0.45f, 4.0f);
+                        ++pairBankCount;
+                    }
+                    const float boost = std::clamp(-grDb / 4.0f, 0.0f, 1.5f);
+                    for (size_t b24 = 0; b24 < static_cast<size_t>(aiautopan::kNumBands24); ++b24)
+                    {
+                        const float fc = aiautopan::kBand24CenterHz[b24];
+                        if (fc >= rule.minFrequencyHz && fc <= rule.maxFrequencyHz)
+                            pairBoost24[b24] = std::max(pairBoost24[b24], boost);
+                    }
+                }
+                break;
+            }
+        }
+        for (size_t k = 0; k < aiautopan::AutoPanProcessor::kMaxPairwiseScRules; ++k)
+        {
+            atomicPairwiseScCenterHz[k].store(pairBankHz[k], std::memory_order_relaxed);
+            atomicPairwiseScQ[k].store(pairBankQ[k], std::memory_order_relaxed);
+            atomicPairwiseScGrDb[k].store(pairBankGrDb[k], std::memory_order_relaxed);
+        }
+        for (size_t b24 = 0; b24 < static_cast<size_t>(aiautopan::kNumBands24); ++b24)
+            atomicPairwiseSidechain24[b24].store(pairBoost24[b24], std::memory_order_relaxed);
+    }
     atomicResFreqHz.store(solverOut.resonanceFreqHz, std::memory_order_relaxed);
     atomicResDipDb.store(solverOut.resonanceDipDb, std::memory_order_relaxed);
     atomicTransientDrive.store(solverOut.transientDrive, std::memory_order_relaxed);
@@ -3478,6 +3648,12 @@ void AIAutoPanAudioProcessor::timerCallback()
     atomicNoteClashHz.store(solverOut.noteClashNotchHz, std::memory_order_relaxed);
     atomicNoteClashNotchDb.store(solverOut.noteClashNotchDb, std::memory_order_relaxed);
     atomicNoteClashSemis.store(solverOut.noteClashPitchSemitones, std::memory_order_relaxed);
+    atomicHumDetectHz.store(solverOut.humDetectHz, std::memory_order_relaxed);
+    atomicHumNotchDb.store(solverOut.humNotchDepthDb, std::memory_order_relaxed);
+    atomicRoomModeHz.store(solverOut.roomModeHz, std::memory_order_relaxed);
+    atomicRoomModeDipDb.store(solverOut.roomModeDipDb, std::memory_order_relaxed);
+    atomicTransientBrightDb.store(solverOut.transientBrightDb, std::memory_order_relaxed);
+    atomicTonalBodyTiltDb.store(solverOut.tonalBodyTiltDb, std::memory_order_relaxed);
     atomicSpotlightDb.store(solverOut.spotlightTrimDb, std::memory_order_relaxed);
     atomicProximityDeBoom.store(solverOut.proximityDeBoomAmount, std::memory_order_relaxed);
     atomicVocalFundHz.store(features.fundamentalHz, std::memory_order_relaxed);
@@ -3487,7 +3663,9 @@ void AIAutoPanAudioProcessor::timerCallback()
     atomicStudioRoom.store(studioRoomIdx, std::memory_order_relaxed);
     const bool useLockedPhase = ((staticMixLocked || isLocked) && hasMasterDirectedPhase && phaseAlign && !isMaster);
     atomicPhaseInvert.store(useLockedPhase ? masterDirectedPhaseInvert : solverOut.recommendPolarityInvert, std::memory_order_relaxed);
-    atomicPhaseDelayMs.store(useLockedPhase ? masterDirectedPhaseDelayMs : solverOut.recommendedPhaseDelayMs, std::memory_order_relaxed);
+    atomicPhaseDelayMs.store(useLockedPhase ? masterDirectedPhaseDelayMs
+                                            : std::clamp(solverOut.recommendedPhaseDelayMs + solverOut.recommendedPocketDelayMs, 0.0f, 8.0f),
+                             std::memory_order_relaxed);
     atomicMasterMakeupDb.store(solverOut.masterMakeupDb, std::memory_order_relaxed);
     sectionBase.gainDb = (autoGainEnabled && hasMasterDirectedGain && !isMaster)
         ? (staticMixLocked ? masterDirectedGainDb : (0.65f * masterDirectedGainDb + 0.35f * solverOut.recommendedGainDb))
@@ -3648,6 +3826,23 @@ void AIAutoPanAudioProcessor::timerCallback()
         latestUIState.currentDepth = solverOut.recommendedDepth;
         latestUIState.autoGainDb = solverOut.recommendedGainDb;
         latestUIState.sidechainGrDb = atomicSidechainGrDb.load(std::memory_order_relaxed);
+        {
+            const auto groove = aiautopan::computeGrooveTimingPlan(
+                static_cast<float>(atomicHostBpm.load(std::memory_order_relaxed)), features.transientRatio);
+            latestUIState.grooveScReleaseMs = groove.sidechainReleaseMs;
+            latestUIState.grooveVerbPreDelayMs = groove.reverbPreDelayMs;
+            const auto densityPlan = aiautopan::computeArrangementDensityPlan(allTracks);
+            latestUIState.arrangementDensity01 = densityPlan.density01;
+            latestUIState.arrangementActiveMidCount = densityPlan.activeMidTrackCount;
+            latestUIState.arrangementWidthScale = densityPlan.secondaryWidthScale;
+            latestUIState.arrangementHpfLiftHz = densityPlan.secondaryHpfLiftHz;
+        }
+        for (size_t k = 0; k < aiautopan::AutoPanProcessor::kMaxPairwiseScRules; ++k)
+        {
+            latestUIState.pairwiseScCenterHz[k] = atomicPairwiseScCenterHz[k].load(std::memory_order_relaxed);
+            latestUIState.pairwiseScQ[k] = atomicPairwiseScQ[k].load(std::memory_order_relaxed);
+            latestUIState.pairwiseScGrDb[k] = atomicPairwiseScGrDb[k].load(std::memory_order_relaxed);
+        }
         latestUIState.resonanceDipDb = solverOut.resonanceDipDb;
         const auto masterOutputFeatures = isMaster ? masterOutputAnalyzer.getLatestFeatures() : aiautopan::AudioFeatures{};
         latestUIState.referenceComparisonOutput = masterOutputFeatures;
@@ -3678,6 +3873,32 @@ void AIAutoPanAudioProcessor::timerCallback()
         latestUIState.mixHealthScore = solverOut.mixHealthScore;
         latestUIState.autoDoctorEnabled = autoMixDoctor;
         latestUIState.autoDoctorJustHealed = (autoDoctorHealedFlashTicks > 0);
+        {
+            const auto keyCons = aiautopan::estimateSongKeyConsensus(allTracks);
+            const bool pinned = keyTempoPinned.load(std::memory_order_relaxed);
+            latestUIState.keyTempoPinned = pinned;
+            latestUIState.keyConfidence01 = keyCons.confidence;
+            if (pinned)
+            {
+                aiautopan::SongKeyConsensus overrideCons = keyCons;
+                const int pinRoot = pinnedKeyRoot.load(std::memory_order_relaxed);
+                if (pinRoot >= 0 && pinRoot < 12)
+                {
+                    overrideCons.valid = true;
+                    overrideCons.rootPitchClass = pinRoot;
+                }
+                const float pinBpm = pinnedBpm.load(std::memory_order_relaxed);
+                const float effBpm = (pinBpm >= 40.0f && pinBpm <= 240.0f)
+                    ? pinBpm
+                    : static_cast<float>(atomicHostBpm.load(std::memory_order_relaxed));
+                latestUIState.keyTempoSummary = juce::String(aiautopan::formatSongKeyAndTempoSummary(overrideCons, effBpm)) + " [PIN]";
+            }
+            else
+            {
+                latestUIState.keyTempoSummary = juce::String(aiautopan::formatSongKeyAndTempoSummary(
+                    keyCons, static_cast<float>(atomicHostBpm.load(std::memory_order_relaxed))));
+            }
+        }
         latestUIState.mixHeadroomEnabled = mixHeadroom;
         latestUIState.scorecard = solverOut.scorecard;
         latestUIState.liveActivityLine = mixBus.hasLockIssue()
@@ -3980,7 +4201,7 @@ bool AIAutoPanAudioProcessor::setCodecAuditionMode(int mode) noexcept
         return true;
     }
     const auto* snapshot = codecAuditionSource.currentOnMessageThread();
-    if ((mode != 1 && mode != 2) || snapshot == nullptr || snapshot->source == nullptr
+    if ((mode < 1 || mode > 3) || snapshot == nullptr || snapshot->source == nullptr
         || std::abs(snapshot->source->sampleRate - codecAuditionHostRate.load(std::memory_order_relaxed)) > 0.5
         || !atomicMasterBusMode.load(std::memory_order_relaxed) || isNonRealtime()
         || atomicListenRef.load(std::memory_order_relaxed) || isPendingMasterPreviewActive()
@@ -4597,6 +4818,10 @@ void AIAutoPanAudioProcessor::toggleLearn4Bars()
 aiautopan::SolverSettings AIAutoPanAudioProcessor::buildMasterAutoMixSolverSettings(const aiautopan::MasterConductorState* mc) const
 {
     aiautopan::SolverSettings s;
+    {
+        const std::lock_guard<std::mutex> rulesLock(trackMaskingRulesMutex);
+        s.trackMaskingRules = trackMaskingRules;
+    }
     s.genre = static_cast<aiautopan::GenreProfile>(static_cast<int>(apvts.getRawParameterValue("genre")->load()));
     s.spread = apvts.getRawParameterValue("spread")->load() * 0.01f;
     s.centerAnchor = apvts.getRawParameterValue("centerAnchor")->load() * 0.01f;
@@ -4641,6 +4866,17 @@ aiautopan::SolverSettings AIAutoPanAudioProcessor::buildMasterAutoMixSolverSetti
     s.refStereoWidth = refSrc->refStereoWidth;
     s.refLufs = refSrc->refLufs;
     s.refPlr = refSrc->refPlr;
+    {
+        const std::lock_guard<std::mutex> tasteLock(personalMixTasteMutex);
+        const auto nudge = personalMixTaste.getNudge(s.genre);
+        s.tasteVocalBalanceDb = nudge.vocalBalanceDb;
+        s.tasteBassWeightDb = nudge.bassWeightDb;
+        s.tasteBrightnessDb = nudge.brightnessDb;
+        s.tasteWidthScale = nudge.widthScale;
+        for (int r = 0; r < static_cast<int>(aiautopan::InstrumentRole::Count); ++r)
+            s.tasteRoleNudges[static_cast<size_t>(r)] = personalMixTaste.getRoleNudge(s.genre, static_cast<aiautopan::InstrumentRole>(r));
+        s.mixRegressor = &onnxMixRegressor;
+    }
     return s;
 }
 
@@ -4891,6 +5127,12 @@ bool AIAutoPanAudioProcessor::publishWholeSongDirectives(std::vector<aiautopan::
     const int proposalProfile = std::clamp(
         static_cast<int>(apvts.getRawParameterValue("autoMixProposalProfile")->load()), 0, 2);
     const auto baseDirectives = directives;
+    std::vector<DurableTrackProposalEdit> savedTrackEdits;
+    {
+        const std::lock_guard<std::mutex> editsLock(durableTrackProposalEditsMutex);
+        savedTrackEdits = durableTrackProposalEdits;
+    }
+    std::unordered_map<uint64_t, DurableTrackProposalEdit> appliedTrackEdits;
     for (auto& directive : directives)
     {
         const auto track = std::find_if(songSummary.begin(), songSummary.end(),
@@ -4899,7 +5141,48 @@ bool AIAutoPanAudioProcessor::publishWholeSongDirectives(std::vector<aiautopan::
             });
         if (track != songSummary.end())
         {
-            aiautopan::applyAutoMixProposalProfile(directive, *track, proposalProfile);
+            const auto savedEdit = std::find_if(savedTrackEdits.begin(), savedTrackEdits.end(),
+                [&songSummary, &track](const auto& candidate) {
+                    if (candidate.targetInstanceId != 0
+                        && candidate.targetInstanceId == track->instanceId)
+                        return true;
+                    if (candidate.trackName.empty() || candidate.trackName != track->trackName)
+                        return false;
+                    return std::count_if(songSummary.begin(), songSummary.end(),
+                        [&candidate](const auto& other) {
+                            return other.trackName == candidate.trackName;
+                        }) == 1;
+                });
+            const DurableTrackProposalEdit* edit = savedEdit != savedTrackEdits.end()
+                ? &*savedEdit : nullptr;
+            appliedTrackEdits[directive.targetInstanceId] = edit != nullptr
+                ? *edit : DurableTrackProposalEdit{};
+            const int trackProfile = edit != nullptr && edit->profile >= 0
+                ? edit->profile : proposalProfile;
+            aiautopan::applyAutoMixProposalProfile(directive, *track, trackProfile);
+            if (edit != nullptr)
+            {
+                if (edit->strengthPct >= 0)
+                    directive.proposalStrengthPct = static_cast<float>(edit->strengthPct);
+                if (edit->hasSectionTransition && directive.hasSectionAutomation != 0)
+                    directive.sectionTransitionMs = edit->sectionTransitionMs;
+                if (directive.hasSectionAutomation != 0)
+                {
+                    for (size_t section = 0; section < edit->hasSectionSettings.size(); ++section)
+                    {
+                        if (!edit->hasSectionSettings[section])
+                            continue;
+                        const auto& sectionEdit = edit->sectionSettings[section];
+                        directive.sectionGainTrimDb[section] = sectionEdit.gainDb;
+                        directive.sectionDepthTrim[section] = sectionEdit.depth;
+                        directive.sectionWidthTrim[section] = sectionEdit.width;
+                        directive.sectionCompThreshTrimDb[section] = sectionEdit.compThresholdDb;
+                        directive.sectionTailScale[section] = sectionEdit.tailScale;
+                        std::copy(sectionEdit.eqDb.begin(), sectionEdit.eqDb.end(),
+                                  directive.sectionEq6TrimDb[section]);
+                    }
+                }
+            }
             aiautopan::limitAutoMixGainForPeak(directive, *track);
         }
     }
@@ -4924,8 +5207,6 @@ bool AIAutoPanAudioProcessor::publishWholeSongDirectives(std::vector<aiautopan::
         pendingSectionOverrides.clear();
         pendingTrackProposalProfiles.clear();
         pendingTrackProposalStrengths.clear();
-        pendingTrackProposalProfiles.clear();
-        pendingTrackProposalStrengths.clear();
         for (const auto& directive : pendingWholeSongDirectives)
         {
             const auto track = std::find_if(
@@ -4936,6 +5217,24 @@ bool AIAutoPanAudioProcessor::publishWholeSongDirectives(std::vector<aiautopan::
             if (track == pendingWholeSongSummary.end() || track->roleConfidence < 0.50f
                 || (track->channelFeaturesMask & aiautopan::kTrackBlocksMasterDirectives) != 0)
                 pendingExcludedTrackIds.insert(directive.targetInstanceId);
+
+            const auto savedEdit = appliedTrackEdits.find(directive.targetInstanceId);
+            if (savedEdit != appliedTrackEdits.end())
+            {
+                const auto& edit = savedEdit->second;
+                if (edit.included == 0)
+                    pendingExcludedTrackIds.insert(directive.targetInstanceId);
+                else if (edit.included == 1 && track != pendingWholeSongSummary.end()
+                         && (track->channelFeaturesMask & aiautopan::kTrackBlocksMasterDirectives) == 0)
+                    pendingExcludedTrackIds.erase(directive.targetInstanceId);
+                if (edit.profile >= 0 && edit.profile != proposalProfile)
+                    pendingTrackProposalProfiles[directive.targetInstanceId] = edit.profile;
+                if (edit.strengthPct >= 0 && edit.strengthPct != 100)
+                    pendingTrackProposalStrengths[directive.targetInstanceId] = edit.strengthPct;
+                if (std::any_of(edit.hasSectionSettings.begin(), edit.hasSectionSettings.end(),
+                                [](bool value) { return value; }))
+                    pendingSectionOverrides[directive.targetInstanceId] = edit.hasSectionSettings;
+            }
         }
         if (++pendingWholeSongReviewRevision == 0)
             ++pendingWholeSongReviewRevision;
@@ -4996,7 +5295,7 @@ bool AIAutoPanAudioProcessor::applyWholeSongDirectives(
 
 bool AIAutoPanAudioProcessor::hasPendingWholeSongReview() const
 {
-    const std::lock_guard<std::mutex> pendingLock(pendingReviewMutex);
+    std::unique_lock<std::mutex> pendingLock(pendingReviewMutex);
     return pendingWholeSongReviewAvailable;
 }
 
@@ -5164,6 +5463,20 @@ juce::String AIAutoPanAudioProcessor::formatReferenceComparison(const UIStateSna
     return report;
 }
 
+juce::String AIAutoPanAudioProcessor::getPeerVersionMismatchWarning() const
+{
+    const auto mismatch = mixBus.detectPeerVersionMismatch();
+    if (!mismatch.found)
+        return {};
+    juce::String msg = "LINK MISMATCH: ";
+    if (mismatch.oppositeEditionDetected)
+        msg += "Full & Demo instances in same DAW cannot link";
+    else
+        msg += "Other instance uses protocol v" + juce::String(static_cast<int>(mismatch.detectedProtocolVersion))
+             + " (this build: v" + juce::String(static_cast<int>(aiautopan::MixBusIPC::kVersion)) + ")";
+    return msg;
+}
+
 juce::String AIAutoPanAudioProcessor::getSessionDiagnostics() const
 {
     const auto snapshot = getUIStateSnapshot();
@@ -5184,6 +5497,17 @@ juce::String AIAutoPanAudioProcessor::getSessionDiagnostics() const
               "audio processing and latency settings are unchanged.\n";
     if (mixBus.hasLockIssue())
         report << "\nLinked-track synchronization encountered an error. Verify changes and restart the host if needed.\n";
+    const auto peerMismatch = mixBus.detectPeerVersionMismatch();
+    if (peerMismatch.found)
+    {
+        report << "\nWARNING: Incompatible Smartass VST instance detected in this host process";
+        if (peerMismatch.oppositeEditionDetected)
+            report << " (Full vs Demo edition mismatch)";
+        if (peerMismatch.detectedProtocolVersion != aiautopan::MixBusIPC::kVersion)
+            report << " (protocol v" << static_cast<int>(peerMismatch.detectedProtocolVersion)
+                   << " vs this instance v" << static_cast<int>(aiautopan::MixBusIPC::kVersion) << ")";
+        report << ". Instances on different versions or editions cannot link; update all tracks to the same build.\n";
+    }
     if (!snapshot.masterBusMode && !snapshot.masterLinked)
         report << "\nNo master conductor was observed by this instance.\n";
     if (snapshot.autoMixHasCachedSong)
@@ -5207,6 +5531,38 @@ juce::String AIAutoPanAudioProcessor::getSessionDiagnostics() const
     }
     report << "\n\nLast linked-track delivery:\n" << getLastMixDeliveryReport()
            << "\n\nLast section timeline sync:\n" << getSectionTimelineDeliveryReport();
+
+    int populatedSnapshots = 0;
+    for (size_t s = 0; s < aiautopan::MixSnapshotBank::kNumSlots; ++s)
+        if (mixSnapshotBank.hasSlot(s))
+            ++populatedSnapshots;
+    report << "\n\nMixSnapshotBank: " << populatedSnapshots << "/" << static_cast<int>(aiautopan::MixSnapshotBank::kNumSlots)
+           << " slots populated (active=" << (mixSnapshotBank.getActiveSlot() + 1) << ").";
+    if (snapshot.keyTempoSummary.isNotEmpty())
+        report << "\nSong Key/Tempo: " << snapshot.keyTempoSummary
+               << " (confidence " << juce::String(static_cast<int>(std::round(snapshot.keyConfidence01 * 100.0f))) << "%).";
+    juce::StringArray scRules;
+    for (size_t k = 0; k < aiautopan::AutoPanProcessor::kMaxPairwiseScRules; ++k)
+    {
+        if (snapshot.pairwiseScCenterHz[k] > 25.0f && snapshot.pairwiseScGrDb[k] < -0.05f)
+            scRules.add("SC" + juce::String(static_cast<int>(k + 1)) + " "
+                        + juce::String(static_cast<int>(std::round(snapshot.pairwiseScCenterHz[k]))) + "Hz Q="
+                        + juce::String(snapshot.pairwiseScQ[k], 1) + " GR="
+                        + juce::String(snapshot.pairwiseScGrDb[k], 1) + "dB");
+    }
+    if (!scRules.isEmpty())
+        report << "\nActive Pairwise Sidechain Bank: " << scRules.joinIntoString(" | ");
+    report << "\nGroove Timing: SC Release=" << juce::String(snapshot.grooveScReleaseMs, 1)
+           << " ms | Verb Pre-Delay=" << juce::String(snapshot.grooveVerbPreDelayMs, 1) << " ms.";
+    {
+        const auto roleP = getCustomRoleClassifierModelPath();
+        const auto regP = getCustomMixRegressorModelPath();
+        const auto stemP = getCustomNeuralStemModelPath();
+        if (roleP.isNotEmpty() || regP.isNotEmpty() || stemP.isNotEmpty())
+            report << "\nCustom ONNX Models: role=" << (roleP.isEmpty() ? juce::String("<bundled>") : roleP)
+                   << " | regressor=" << (regP.isEmpty() ? juce::String("<bundled>") : regP)
+                   << " | stem=" << (stemP.isEmpty() ? juce::String("<bundled>") : stemP);
+    }
     return report;
 }
 
@@ -5449,6 +5805,95 @@ juce::String AIAutoPanAudioProcessor::getLastProposalHistoryDeliveryReport() con
     return report;
 }
 
+std::vector<aiautopan::TrackMaskingRule> AIAutoPanAudioProcessor::getTrackMaskingRules() const
+{
+    const std::lock_guard<std::mutex> rulesLock(trackMaskingRulesMutex);
+    return trackMaskingRules;
+}
+
+bool AIAutoPanAudioProcessor::setTrackMaskingRule(const aiautopan::TrackMaskingRule& rule)
+{
+    if (!aiautopan::isValidTrackMaskingRule(rule))
+        return false;
+
+    {
+        const std::lock_guard<std::mutex> rulesLock(trackMaskingRulesMutex);
+        const auto existing = std::find_if(trackMaskingRules.begin(), trackMaskingRules.end(),
+            [&rule](const auto& current) {
+                return (current.priorityTrackId == rule.priorityTrackId
+                        && current.yieldingTrackId == rule.yieldingTrackId)
+                    || (current.priorityTrackName == rule.priorityTrackName
+                        && current.yieldingTrackName == rule.yieldingTrackName);
+            });
+        if (existing != trackMaskingRules.end())
+            *existing = rule;
+        else
+        {
+            if (trackMaskingRules.size() >= 16)
+                return false;
+            trackMaskingRules.push_back(rule);
+        }
+    }
+
+    updateHostDisplay();
+    return true;
+}
+
+bool AIAutoPanAudioProcessor::removeTrackMaskingRule(size_t index)
+{
+    {
+        const std::lock_guard<std::mutex> rulesLock(trackMaskingRulesMutex);
+        if (index >= trackMaskingRules.size())
+            return false;
+        trackMaskingRules.erase(trackMaskingRules.begin() + static_cast<std::ptrdiff_t>(index));
+    }
+
+    updateHostDisplay();
+    return true;
+}
+
+void AIAutoPanAudioProcessor::updateDurableTrackProposalEdit(
+    const aiautopan::MixTrackSnapshot& track, int profile, int strengthPct, int included,
+    int section, const PendingSectionSettings* sectionSettings, float sectionTransitionMs)
+{
+    const std::lock_guard<std::mutex> editsLock(durableTrackProposalEditsMutex);
+    const bool trackNameIsUnique = !track.trackName.empty()
+        && std::count_if(pendingWholeSongSummary.begin(), pendingWholeSongSummary.end(),
+            [&track](const auto& candidate) { return candidate.trackName == track.trackName; }) == 1;
+    auto edit = std::find_if(durableTrackProposalEdits.begin(), durableTrackProposalEdits.end(),
+        [&track, trackNameIsUnique](const auto& candidate) {
+            return (candidate.targetInstanceId != 0 && candidate.targetInstanceId == track.instanceId)
+                || (trackNameIsUnique && !candidate.trackName.empty()
+                    && candidate.trackName == track.trackName);
+        });
+    if (edit == durableTrackProposalEdits.end())
+    {
+        if (durableTrackProposalEdits.size() >= static_cast<size_t>(aiautopan::kMaxMixTracks))
+            return;
+        durableTrackProposalEdits.emplace_back();
+        edit = std::prev(durableTrackProposalEdits.end());
+    }
+
+    edit->targetInstanceId = track.instanceId;
+    edit->trackName = track.trackName;
+    if (profile != -2)
+        edit->profile = profile;
+    if (strengthPct != -2)
+        edit->strengthPct = strengthPct;
+    if (included != -1)
+        edit->included = included;
+    if (section >= 0 && section < 3 && sectionSettings != nullptr)
+    {
+        edit->hasSectionSettings[static_cast<size_t>(section)] = true;
+        edit->sectionSettings[static_cast<size_t>(section)] = *sectionSettings;
+    }
+    if (sectionTransitionMs != -999.0f)
+    {
+        edit->hasSectionTransition = true;
+        edit->sectionTransitionMs = sectionTransitionMs;
+    }
+}
+
 bool AIAutoPanAudioProcessor::canApplyPendingWholeSongMix() const
 {
     const std::lock_guard<std::mutex> pendingLock(pendingReviewMutex);
@@ -5499,6 +5944,44 @@ void AIAutoPanAudioProcessor::stopPendingMasterPreview() noexcept
 bool AIAutoPanAudioProcessor::isPendingMasterPreviewActive() const noexcept
 {
     return masterPreviewLifecycle.isActive();
+}
+
+bool AIAutoPanAudioProcessor::beginFullProposalAudition()
+{
+    if (isFullProposalAuditionActive())
+        return true;
+    std::vector<aiautopan::SharedTrackDirective> directives;
+    std::vector<aiautopan::MixTrackSnapshot> summary;
+    bool hasMaster = false;
+    {
+        const std::lock_guard<std::mutex> pendingLock(pendingReviewMutex);
+        if (!pendingWholeSongReviewAvailable)
+            return false;
+        directives = pendingWholeSongDirectives;
+        std::erase_if(directives, [this](const auto& directive) {
+            return pendingExcludedTrackIds.contains(directive.targetInstanceId);
+        });
+        summary = pendingWholeSongSummary;
+        hasMaster = hasPendingAutoMasterProfile && pendingAutoMasterProfile.valid;
+    }
+    if (directives.empty() && !hasMaster)
+        return false;
+    bool startedAny = false;
+    if (!directives.empty())
+        startedAny = applyWholeSongDirectives(directives, summary, false);
+    if (hasMaster)
+        startedAny = beginPendingMasterPreview() || startedAny;
+    if (startedAny)
+        fullProposalAuditionActive.store(true, std::memory_order_release);
+    return startedAny;
+}
+
+void AIAutoPanAudioProcessor::stopFullProposalAudition()
+{
+    if (!fullProposalAuditionActive.exchange(false, std::memory_order_acq_rel))
+        return;
+    stopPendingMasterPreview();
+    sendProposalHistory(false);
 }
 
 juce::String AIAutoPanAudioProcessor::getPendingWholeSongReviewText(bool includeAllTracks) const
@@ -5601,6 +6084,18 @@ juce::String AIAutoPanAudioProcessor::getPendingWholeSongReviewText(bool include
          << "A track may disconnect or block directives after this snapshot; check delivery after applying. "
          << "Peak capture depends on linked synchronization and may miss audio at the beginning or end; "
          << "verify the finished output with a true-peak meter.\n";
+    const auto maskingRules = getTrackMaskingRules();
+    if (!maskingRules.empty())
+    {
+        text << "\nConfigured track-to-track masking rules (based on concurrent active analysis windows):\n";
+        for (const auto& rule : maskingRules)
+            text << "- " << juce::String(rule.priorityTrackName) << " has priority over "
+                 << juce::String(rule.yieldingTrackName) << "; "
+                 << juce::String(rule.minFrequencyHz, 0) << "–"
+                 << juce::String(rule.maxFrequencyHz, 0) << " Hz, maximum "
+                 << juce::String(rule.maxCutDb, 1) << " dB cut.\n";
+        text << "Rules are stored in project state and affect a newly solved proposal; changing a rule does not rewrite this staged proposal.\n";
+    }
     if (!pendingUnobservedTrackNames.empty())
     {
         text << "\nLinked tracks with no active audio observed during analysis (no proposal):\n";
@@ -5960,7 +6455,7 @@ AIAutoPanAudioProcessor::getPendingWholeSongTrackChoices() const
 bool AIAutoPanAudioProcessor::setPendingWholeSongTrackIncluded(
     uint64_t reviewRevision, uint64_t targetInstanceId, bool included)
 {
-    const std::lock_guard<std::mutex> pendingLock(pendingReviewMutex);
+    std::unique_lock<std::mutex> pendingLock(pendingReviewMutex);
     if (!pendingWholeSongReviewAvailable || reviewRevision != pendingWholeSongReviewRevision)
         return false;
 
@@ -5979,6 +6474,16 @@ bool AIAutoPanAudioProcessor::setPendingWholeSongTrackIncluded(
         if (summary != pendingWholeSongSummary.end()
             && (summary->channelFeaturesMask & aiautopan::kTrackBlocksMasterDirectives) != 0)
             return false;
+        if (summary != pendingWholeSongSummary.end())
+            updateDurableTrackProposalEdit(*summary, -2, -2, 1, -1, nullptr, -999.0f);
+    }
+    else
+    {
+        const auto summary = std::find_if(
+            pendingWholeSongSummary.begin(), pendingWholeSongSummary.end(),
+            [targetInstanceId](const auto& candidate) { return candidate.instanceId == targetInstanceId; });
+        if (summary != pendingWholeSongSummary.end())
+            updateDurableTrackProposalEdit(*summary, -2, -2, 0, -1, nullptr, -999.0f);
     }
 
     stopPendingMasterPreview();
@@ -5986,6 +6491,8 @@ bool AIAutoPanAudioProcessor::setPendingWholeSongTrackIncluded(
         pendingExcludedTrackIds.erase(targetInstanceId);
     else
         pendingExcludedTrackIds.insert(targetInstanceId);
+    pendingLock.unlock();
+    updateHostDisplay(ChangeDetails{}.withNonParameterStateChanged(true));
     return true;
 }
 
@@ -6005,7 +6512,7 @@ bool AIAutoPanAudioProcessor::setPendingSectionSettings(
         }))
         return false;
 
-    const std::lock_guard<std::mutex> pendingLock(pendingReviewMutex);
+    std::unique_lock<std::mutex> pendingLock(pendingReviewMutex);
     if (!pendingWholeSongReviewAvailable || reviewRevision != pendingWholeSongReviewRevision)
         return false;
     const auto directive = std::find_if(pendingWholeSongDirectives.begin(), pendingWholeSongDirectives.end(),
@@ -6031,8 +6538,11 @@ bool AIAutoPanAudioProcessor::setPendingSectionSettings(
     stopPendingMasterPreview();
     *directive = candidate;
     pendingSectionOverrides[targetInstanceId][index] = true;
+    updateDurableTrackProposalEdit(*track, -2, -2, -1, section, &settings, transitionMs);
     if (++pendingWholeSongReviewRevision == 0)
         ++pendingWholeSongReviewRevision;
+    pendingLock.unlock();
+    updateHostDisplay(ChangeDetails{}.withNonParameterStateChanged(true));
     return true;
 }
 
@@ -6075,7 +6585,7 @@ bool AIAutoPanAudioProcessor::preparePendingTrackProfile(
 
 bool AIAutoPanAudioProcessor::setPendingWholeSongProposalProfile(uint64_t reviewRevision, int profile)
 {
-    const std::lock_guard<std::mutex> pendingLock(pendingReviewMutex);
+    std::unique_lock<std::mutex> pendingLock(pendingReviewMutex);
     if (!pendingWholeSongReviewAvailable || reviewRevision != pendingWholeSongReviewRevision
         || profile < 0 || profile > 2 || pendingWholeSongBaseDirectives.empty())
         return false;
@@ -6100,15 +6610,34 @@ bool AIAutoPanAudioProcessor::setPendingWholeSongProposalProfile(uint64_t review
     pendingWholeSongDirectives = std::move(options);
     pendingWholeSongProposalProfile = profile;
     pendingTrackProposalProfiles.clear();
+    {
+        // "All tracks" replaces individual profiles, so their saved per-track overrides must not return on re-solve.
+        const std::lock_guard<std::mutex> editsLock(durableTrackProposalEditsMutex);
+        for (auto& edit : durableTrackProposalEdits)
+        {
+            const bool staged = std::any_of(pendingWholeSongSummary.begin(), pendingWholeSongSummary.end(),
+                [this, &edit](const auto& track) {
+                    if (edit.targetInstanceId != 0 && edit.targetInstanceId == track.instanceId)
+                        return true;
+                    return !edit.trackName.empty() && edit.trackName == track.trackName
+                        && std::count_if(pendingWholeSongSummary.begin(), pendingWholeSongSummary.end(),
+                               [&track](const auto& other) { return other.trackName == track.trackName; }) == 1;
+                });
+            if (staged)
+                edit.profile = -1;
+        }
+    }
     if (++pendingWholeSongReviewRevision == 0)
         ++pendingWholeSongReviewRevision;
+    pendingLock.unlock();
+    updateHostDisplay(ChangeDetails{}.withNonParameterStateChanged(true));
     return true;
 }
 
 bool AIAutoPanAudioProcessor::setPendingWholeSongTrackProposalProfile(
     uint64_t reviewRevision, uint64_t targetInstanceId, int profile)
 {
-    const std::lock_guard<std::mutex> pendingLock(pendingReviewMutex);
+    std::unique_lock<std::mutex> pendingLock(pendingReviewMutex);
     if (!pendingWholeSongReviewAvailable || reviewRevision != pendingWholeSongReviewRevision
         || profile < 0 || profile > 2)
         return false;
@@ -6137,15 +6666,20 @@ bool AIAutoPanAudioProcessor::setPendingWholeSongTrackProposalProfile(
         pendingTrackProposalProfiles.erase(targetInstanceId);
     else
         pendingTrackProposalProfiles[targetInstanceId] = profile;
+    updateDurableTrackProposalEdit(
+        *track, profile == pendingWholeSongProposalProfile ? -1 : profile,
+        -2, -1, -1, nullptr, -999.0f);
     if (++pendingWholeSongReviewRevision == 0)
         ++pendingWholeSongReviewRevision;
+    pendingLock.unlock();
+    updateHostDisplay(ChangeDetails{}.withNonParameterStateChanged(true));
     return true;
 }
 
 bool AIAutoPanAudioProcessor::setPendingWholeSongTrackProposalStrength(
     uint64_t reviewRevision, uint64_t targetInstanceId, int strengthPct)
 {
-    const std::lock_guard<std::mutex> pendingLock(pendingReviewMutex);
+    std::unique_lock<std::mutex> pendingLock(pendingReviewMutex);
     if (!pendingWholeSongReviewAvailable || reviewRevision != pendingWholeSongReviewRevision
         || strengthPct < 0 || strengthPct > 100)
         return false;
@@ -6164,8 +6698,15 @@ bool AIAutoPanAudioProcessor::setPendingWholeSongTrackProposalStrength(
         pendingTrackProposalStrengths.erase(targetInstanceId);
     else
         pendingTrackProposalStrengths[targetInstanceId] = strengthPct;
+    const auto track = std::find_if(pendingWholeSongSummary.begin(), pendingWholeSongSummary.end(),
+        [targetInstanceId](const auto& value) { return value.instanceId == targetInstanceId; });
+    if (track != pendingWholeSongSummary.end())
+        updateDurableTrackProposalEdit(*track, -2, strengthPct == 100 ? -1 : strengthPct,
+                                       -1, -1, nullptr, -999.0f);
     if (++pendingWholeSongReviewRevision == 0)
         ++pendingWholeSongReviewRevision;
+    pendingLock.unlock();
+    updateHostDisplay(ChangeDetails{}.withNonParameterStateChanged(true));
     return true;
 }
 
@@ -6342,6 +6883,7 @@ AIAutoPanAudioProcessor::getAutoMasterPreferenceCounts(int genre, int mixIntent,
 
 void AIAutoPanAudioProcessor::applyPendingWholeSongMix()
 {
+    fullProposalAuditionActive.store(false, std::memory_order_release);
     stopPendingMasterPreview();
     std::vector<aiautopan::SharedTrackDirective> directives;
     std::vector<aiautopan::MixTrackSnapshot> summary;
@@ -6444,6 +6986,37 @@ void AIAutoPanAudioProcessor::applyPendingWholeSongMix()
 
     recordWholeSongProposalFeedback(feedbackIntent, acceptedFeedback, rejectedFeedback, reviewedRoleGroupMask);
     recordFeatureProposalFeedback(feedbackIntent, acceptedFeatureFeedback, rejectedFeatureFeedback);
+    if (!directives.empty())
+    {
+        float voxSum = 0.0f, bassSum = 0.0f;
+        int voxN = 0, bassN = 0;
+        for (const auto& d : directives)
+        {
+            const auto grp = aiautopan::getRoleProfile(static_cast<aiautopan::InstrumentRole>(d.assignedRole)).stemGroup;
+            if (grp == aiautopan::StemGroup::Vocals) { voxSum += d.assignedGainDb; ++voxN; }
+            else if (grp == aiautopan::StemGroup::Bass) { bassSum += d.assignedGainDb; ++bassN; }
+        }
+        const auto curGenre = static_cast<aiautopan::GenreProfile>(std::clamp(
+            static_cast<int>(apvts.getRawParameterValue("genre")->load()),
+            0, static_cast<int>(aiautopan::GenreProfile::Count) - 1));
+        const std::lock_guard<std::mutex> tasteLock(personalMixTasteMutex);
+        personalMixTaste.recordPreference(
+            curGenre,
+            voxN > 0 ? std::clamp(voxSum / static_cast<float>(voxN) * 0.15f, -0.5f, 0.5f) : 0.0f,
+            bassN > 0 ? std::clamp(bassSum / static_cast<float>(bassN) * 0.15f, -0.5f, 0.5f) : 0.0f,
+            0.0f, 1.0f);
+        for (const auto& d : directives)
+        {
+            const auto roleEnum = static_cast<aiautopan::InstrumentRole>(
+                std::clamp(static_cast<int>(d.assignedRole), 0, static_cast<int>(aiautopan::InstrumentRole::Count) - 1));
+            personalMixTaste.recordRoleOverride(
+                curGenre, roleEnum,
+                std::clamp(d.assignedGainDb * 0.15f, -0.5f, 0.5f),
+                std::clamp(d.widthAmount / 50.0f, 0.85f, 1.15f),
+                std::clamp(d.assignedEq6Db[5] * 0.15f, -0.5f, 0.5f));
+        }
+        personalMixTaste.saveToFile();
+    }
 
     if (hasMasterProfile && masterProfile.valid)
     {
@@ -6471,6 +7044,8 @@ void AIAutoPanAudioProcessor::applyPendingWholeSongMix()
 
 void AIAutoPanAudioProcessor::discardPendingWholeSongMix() noexcept
 {
+    if (fullProposalAuditionActive.exchange(false, std::memory_order_acq_rel))
+        sendProposalHistory(false);
     stopPendingMasterPreview();
     const std::lock_guard<std::mutex> pendingLock(pendingReviewMutex);
     pendingWholeSongReviewAvailable = false;
@@ -7650,6 +8225,65 @@ void AIAutoPanAudioProcessor::appendSolvedMixStateToTree(juce::ValueTree& state)
     }
     state.addChild(featureFeedbackNode, -1, nullptr);
 
+    juce::ValueTree maskingRulesNode("TrackMaskingRules");
+    {
+        const std::lock_guard<std::mutex> rulesLock(trackMaskingRulesMutex);
+        for (const auto& rule : trackMaskingRules)
+        {
+            juce::ValueTree child("Rule");
+            child.setProperty("priorityTrackId", static_cast<int64_t>(rule.priorityTrackId), nullptr);
+            child.setProperty("yieldingTrackId", static_cast<int64_t>(rule.yieldingTrackId), nullptr);
+            child.setProperty("priorityTrackName", juce::String(rule.priorityTrackName), nullptr);
+            child.setProperty("yieldingTrackName", juce::String(rule.yieldingTrackName), nullptr);
+            child.setProperty("maxCutDb", rule.maxCutDb, nullptr);
+            child.setProperty("minFrequencyHz", rule.minFrequencyHz, nullptr);
+            child.setProperty("maxFrequencyHz", rule.maxFrequencyHz, nullptr);
+            maskingRulesNode.addChild(child, -1, nullptr);
+        }
+    }
+    for (int child = state.getNumChildren() - 1; child >= 0; --child)
+        if (state.getChild(child).hasType("TrackMaskingRules"))
+            state.removeChild(child, nullptr);
+    state.addChild(maskingRulesNode, -1, nullptr);
+
+    juce::ValueTree trackEditsNode("DurableTrackProposalEdits");
+    {
+        const std::lock_guard<std::mutex> editsLock(durableTrackProposalEditsMutex);
+        for (const auto& edit : durableTrackProposalEdits)
+        {
+            juce::ValueTree child("Edit");
+            child.setProperty("targetInstanceId", static_cast<int64_t>(edit.targetInstanceId), nullptr);
+            child.setProperty("trackName", juce::String(edit.trackName), nullptr);
+            child.setProperty("profile", edit.profile, nullptr);
+            child.setProperty("strengthPct", edit.strengthPct, nullptr);
+            child.setProperty("included", edit.included, nullptr);
+            child.setProperty("hasSectionTransition", edit.hasSectionTransition, nullptr);
+            child.setProperty("sectionTransitionMs", edit.sectionTransitionMs, nullptr);
+            for (size_t section = 0; section < edit.hasSectionSettings.size(); ++section)
+            {
+                if (!edit.hasSectionSettings[section])
+                    continue;
+                juce::ValueTree sectionNode("Section");
+                sectionNode.setProperty("index", static_cast<int>(section), nullptr);
+                const auto& settings = edit.sectionSettings[section];
+                sectionNode.setProperty("gainDb", settings.gainDb, nullptr);
+                sectionNode.setProperty("depth", settings.depth, nullptr);
+                sectionNode.setProperty("width", settings.width, nullptr);
+                sectionNode.setProperty("compThresholdDb", settings.compThresholdDb, nullptr);
+                sectionNode.setProperty("tailScale", settings.tailScale, nullptr);
+                for (size_t band = 0; band < settings.eqDb.size(); ++band)
+                    sectionNode.setProperty("eq" + juce::String(static_cast<int>(band)),
+                                            settings.eqDb[band], nullptr);
+                child.addChild(sectionNode, -1, nullptr);
+            }
+            trackEditsNode.addChild(child, -1, nullptr);
+        }
+    }
+    for (int child = state.getNumChildren() - 1; child >= 0; --child)
+        if (state.getChild(child).hasType("DurableTrackProposalEdits"))
+            state.removeChild(child, nullptr);
+    state.addChild(trackEditsNode, -1, nullptr);
+
     {
         std::lock_guard<std::mutex> lock(uiMutex);
         state.setProperty("customTrackName", trackName, nullptr);
@@ -7765,6 +8399,109 @@ void AIAutoPanAudioProcessor::appendSolvedMixStateToTree(juce::ValueTree& state)
         state.setProperty("amFrames", activeAutoMasterProfile.analyzedFrames, nullptr);
         state.setProperty("amSubPhase", activeAutoMasterProfile.subPhaseRisk, nullptr);
         state.setProperty("amTonalCode", activeAutoMasterProfile.tonalVerdictCode, nullptr);
+    }
+}
+
+void AIAutoPanAudioProcessor::restoreMixPreferenceStoresFromTree(const juce::ValueTree& tree)
+{
+    std::vector<aiautopan::TrackMaskingRule> restoredRules;
+    const auto rulesNode = tree.getChildWithName("TrackMaskingRules");
+    if (rulesNode.isValid())
+    {
+        for (int i = 0; i < rulesNode.getNumChildren() && restoredRules.size() < 16; ++i)
+        {
+            const auto child = rulesNode.getChild(i);
+            if (!child.hasType("Rule"))
+                continue;
+            aiautopan::TrackMaskingRule rule;
+            rule.priorityTrackId = static_cast<uint64_t>(
+                static_cast<int64_t>(child.getProperty("priorityTrackId", 0)));
+            rule.yieldingTrackId = static_cast<uint64_t>(
+                static_cast<int64_t>(child.getProperty("yieldingTrackId", 0)));
+            rule.priorityTrackName = child.getProperty("priorityTrackName").toString().toStdString();
+            rule.yieldingTrackName = child.getProperty("yieldingTrackName").toString().toStdString();
+            rule.maxCutDb = static_cast<float>(child.getProperty("maxCutDb", 3.0f));
+            rule.minFrequencyHz = static_cast<float>(child.getProperty("minFrequencyHz", 25.0f));
+            rule.maxFrequencyHz = static_cast<float>(child.getProperty("maxFrequencyHz", 16000.0f));
+            if (aiautopan::isValidTrackMaskingRule(rule))
+                restoredRules.push_back(std::move(rule));
+        }
+    }
+    {
+        const std::lock_guard<std::mutex> rulesLock(trackMaskingRulesMutex);
+        trackMaskingRules = std::move(restoredRules);
+    }
+
+    std::vector<DurableTrackProposalEdit> restoredTrackEdits;
+    const auto trackEditsNode = tree.getChildWithName("DurableTrackProposalEdits");
+    if (trackEditsNode.isValid())
+    {
+        const auto validRange = [](float value, float low, float high) {
+            return std::isfinite(value) && value >= low && value <= high;
+        };
+        for (int i = 0; i < trackEditsNode.getNumChildren()
+             && restoredTrackEdits.size() < static_cast<size_t>(aiautopan::kMaxMixTracks); ++i)
+        {
+            const auto child = trackEditsNode.getChild(i);
+            if (!child.hasType("Edit"))
+                continue;
+            DurableTrackProposalEdit edit;
+            edit.targetInstanceId = static_cast<uint64_t>(
+                static_cast<int64_t>(child.getProperty("targetInstanceId", 0)));
+            edit.trackName = child.getProperty("trackName").toString().toStdString();
+            edit.profile = static_cast<int>(child.getProperty("profile", -1));
+            edit.strengthPct = static_cast<int>(child.getProperty("strengthPct", -1));
+            edit.included = static_cast<int>(child.getProperty("included", -1));
+            edit.hasSectionTransition = static_cast<bool>(child.getProperty("hasSectionTransition", false));
+            edit.sectionTransitionMs = static_cast<float>(child.getProperty("sectionTransitionMs", -1.0f));
+            if (edit.trackName.size() > 256 || (edit.targetInstanceId == 0 && edit.trackName.empty())
+                || edit.profile < -1 || edit.profile > 2
+                || edit.strengthPct < -1 || edit.strengthPct > 100
+                || edit.included < -1 || edit.included > 1
+                || (edit.hasSectionTransition
+                    && !(edit.sectionTransitionMs == -1.0f
+                         || validRange(edit.sectionTransitionMs, 50.0f, 3000.0f))))
+                continue;
+
+            for (int sectionIndex = 0; sectionIndex < child.getNumChildren(); ++sectionIndex)
+            {
+                const auto sectionNode = child.getChild(sectionIndex);
+                if (!sectionNode.hasType("Section"))
+                    continue;
+                const int section = static_cast<int>(sectionNode.getProperty("index", -1));
+                if (section < 0 || section >= static_cast<int>(edit.hasSectionSettings.size()))
+                    continue;
+                auto& settings = edit.sectionSettings[static_cast<size_t>(section)];
+                settings.gainDb = static_cast<float>(sectionNode.getProperty("gainDb", 0.0f));
+                settings.depth = static_cast<float>(sectionNode.getProperty("depth", 0.0f));
+                settings.width = static_cast<float>(sectionNode.getProperty("width", 0.0f));
+                settings.compThresholdDb = static_cast<float>(sectionNode.getProperty("compThresholdDb", 0.0f));
+                settings.tailScale = static_cast<float>(sectionNode.getProperty("tailScale", 1.0f));
+                bool valid = validRange(settings.gainDb, -4.0f, 4.0f)
+                    && validRange(settings.depth, -0.5f, 0.5f)
+                    && validRange(settings.width, -0.5f, 0.5f)
+                    && validRange(settings.compThresholdDb, -6.0f, 6.0f)
+                    && validRange(settings.tailScale, 0.5f, 1.4f);
+                for (size_t band = 0; band < settings.eqDb.size(); ++band)
+                {
+                    settings.eqDb[band] = static_cast<float>(
+                        sectionNode.getProperty("eq" + juce::String(static_cast<int>(band)), 0.0f));
+                    valid = valid && validRange(settings.eqDb[band], -6.0f, 6.0f);
+                }
+                if (valid)
+                    edit.hasSectionSettings[static_cast<size_t>(section)] = true;
+            }
+            if (std::none_of(restoredTrackEdits.begin(), restoredTrackEdits.end(),
+                    [&edit](const auto& existing) {
+                        return edit.targetInstanceId != 0
+                            && existing.targetInstanceId == edit.targetInstanceId;
+                    }))
+                restoredTrackEdits.push_back(std::move(edit));
+        }
+    }
+    {
+        const std::lock_guard<std::mutex> editsLock(durableTrackProposalEditsMutex);
+        durableTrackProposalEdits = std::move(restoredTrackEdits);
     }
 }
 
@@ -8073,6 +8810,7 @@ void AIAutoPanAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
             entry.setProperty("startPpq", timeline.sections[i].startPpq, nullptr);
             entry.setProperty("endPpq", timeline.sections[i].endPpq, nullptr);
             entry.setProperty("scene", timeline.sections[i].scene, nullptr);
+            entry.setProperty("lufsOffsetDb", timeline.sections[i].lufsOffsetDb, nullptr);
             timelineTree.addChild(entry, -1, nullptr);
         }
         for (int i = state.getNumChildren() - 1; i >= 0; --i)
@@ -8117,6 +8855,63 @@ void AIAutoPanAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
     state.setProperty("directiveTargetExclusions", static_cast<int>(getDirectiveTargetExclusions()), nullptr);
     state.setProperty("samplePeakGuardPreset", getSamplePeakGuardPreset(), nullptr);
     state.setProperty("truePeakLimiterPreset", getTruePeakLimiterPreset(), nullptr);
+    {
+        uint32_t exclMask = 0u;
+        for (size_t b = 0; b < surgicalExcludedBands.size(); ++b)
+            if (surgicalExcludedBands[b])
+                exclMask |= (uint32_t { 1 } << static_cast<uint32_t>(b));
+        state.setProperty("surgicalExcludedMask", static_cast<int>(exclMask), nullptr);
+    }
+    state.setProperty("refMorphB01", atomicRefMorphB01.load(std::memory_order_relaxed), nullptr);
+    state.setProperty("keyTempoPinned", keyTempoPinned.load(std::memory_order_relaxed), nullptr);
+    state.setProperty("pinnedBpm", pinnedBpm.load(std::memory_order_relaxed), nullptr);
+    state.setProperty("pinnedKeyRoot", pinnedKeyRoot.load(std::memory_order_relaxed), nullptr);
+    {
+        const std::lock_guard<std::mutex> lock(customOnnxMutex);
+        state.setProperty("customNeuralStemModelPath", customNeuralStemModelPath, nullptr);
+        state.setProperty("customRoleClassifierModelPath", customRoleClassifierModelPath, nullptr);
+        state.setProperty("customMixRegressorModelPath", customMixRegressorModelPath, nullptr);
+        state.setProperty("batchOutDir", batchExportPrefs.lastOutputDir, nullptr);
+        state.setProperty("batchFmtId", batchExportPrefs.formatId, nullptr);
+        state.setProperty("batchStems", batchExportPrefs.exportStems, nullptr);
+        state.setProperty("batchVars", batchExportPrefs.exportVariants, nullptr);
+        state.setProperty("batchTail", batchExportPrefs.tailPadding, nullptr);
+        state.setProperty("batchCodec", batchExportPrefs.codecPreview, nullptr);
+        state.setProperty("batchJson", batchExportPrefs.exportJson, nullptr);
+    }
+    {
+        for (int i = state.getNumChildren() - 1; i >= 0; --i)
+            if (state.getChild(i).hasType("MixSnapshotBank"))
+                state.removeChild(i, nullptr);
+        juce::ValueTree snapTree("MixSnapshotBank");
+        for (size_t s = 0; s < aiautopan::MixSnapshotBank::kNumSlots; ++s)
+        {
+            if (!mixSnapshotBank.hasSlot(s))
+                continue;
+            const auto* slotPtr = mixSnapshotBank.getSlot(s);
+            if (slotPtr == nullptr)
+                continue;
+            juce::ValueTree slotTree("Slot");
+            slotTree.setProperty("idx", static_cast<int>(s), nullptr);
+            slotTree.setProperty("label", juce::String(slotPtr->label), nullptr);
+            for (const auto& d : slotPtr->directives)
+            {
+                juce::ValueTree dTree("Dir");
+                dTree.setProperty("id", static_cast<juce::int64>(d.targetInstanceId), nullptr);
+                dTree.setProperty("pan", d.assignedPan, nullptr);
+                dTree.setProperty("gain", d.assignedGainDb, nullptr);
+                dTree.setProperty("width", d.widthAmount, nullptr);
+                dTree.setProperty("depth", d.depthAmount, nullptr);
+                dTree.setProperty("thresh", d.assignedCompThreshDb, nullptr);
+                dTree.setProperty("ratio", d.assignedCompRatio, nullptr);
+                for (int b = 0; b < 6; ++b)
+                    dTree.setProperty("eq" + juce::String(b), d.assignedEq6Db[b], nullptr);
+                slotTree.addChild(dTree, -1, nullptr);
+            }
+            snapTree.addChild(slotTree, -1, nullptr);
+        }
+        state.addChild(snapTree, -1, nullptr);
+    }
     const auto pinSnapshot = liveTargetPins.snapshot();
     state.setProperty("liveTargetPins", static_cast<int>(pinSnapshot.mask), nullptr);
     const auto& pinned = pinSnapshot.targets;
@@ -8210,6 +9005,12 @@ void AIAutoPanAudioProcessor::setStateInformation(const void* data, int sizeInBy
                                 restored.count = static_cast<uint32_t>(aiautopan::kMaxTimelineSections + 1);
                                 break;
                             }
+                            if (entry.hasProperty("lufsOffsetDb"))
+                            {
+                                float off = 0.0f;
+                                if (parseNumber(entry.getProperty("lufsOffsetDb"), off) && std::isfinite(off))
+                                    section.lufsOffsetDb = std::clamp(off, -6.0f, 3.0f);
+                            }
                         }
                     }
                     else
@@ -8238,6 +9039,78 @@ void AIAutoPanAudioProcessor::setStateInformation(const void* data, int sizeInBy
             truePeakLimiterPreset.store(
                 std::clamp(static_cast<int>(tree.getProperty("truePeakLimiterPreset", 0)), 0, 3),
                 std::memory_order_relaxed);
+            {
+                const uint32_t exclMask = static_cast<uint32_t>(static_cast<int>(tree.getProperty("surgicalExcludedMask", 0)));
+                for (size_t b = 0; b < surgicalExcludedBands.size(); ++b)
+                    surgicalExcludedBands[b] = (exclMask & (uint32_t { 1 } << static_cast<uint32_t>(b))) != 0u;
+                panProcessor.setSurgicalExcludedBands24(surgicalExcludedBands);
+            }
+            if (tree.hasProperty("refMorphB01"))
+            {
+                const float morph = static_cast<float>(tree.getProperty("refMorphB01", 0.0));
+                if (std::isfinite(morph))
+                    atomicRefMorphB01.store(std::clamp(morph, 0.0f, 1.0f), std::memory_order_relaxed);
+            }
+            keyTempoPinned.store(static_cast<bool>(tree.getProperty("keyTempoPinned", false)), std::memory_order_relaxed);
+            {
+                const float pb = static_cast<float>(tree.getProperty("pinnedBpm", 0.0));
+                pinnedBpm.store(std::isfinite(pb) ? std::clamp(pb, 0.0f, 240.0f) : 0.0f, std::memory_order_relaxed);
+                const int pr = static_cast<int>(tree.getProperty("pinnedKeyRoot", -1));
+                pinnedKeyRoot.store((pr >= -1 && pr < 12) ? pr : -1, std::memory_order_relaxed);
+            }
+            {
+                const auto stemP = tree.getProperty("customNeuralStemModelPath", "").toString();
+                const auto roleP = tree.getProperty("customRoleClassifierModelPath", "").toString();
+                const auto regP = tree.getProperty("customMixRegressorModelPath", "").toString();
+                setCustomNeuralStemModelPath(stemP);
+                setCustomOnnxModels(roleP, regP);
+                BatchExportPrefs prefs;
+                prefs.lastOutputDir = tree.getProperty("batchOutDir", "").toString();
+                prefs.formatId = std::clamp(static_cast<int>(tree.getProperty("batchFmtId", 1)), 1, 4);
+                prefs.exportStems = static_cast<bool>(tree.getProperty("batchStems", false));
+                prefs.exportVariants = static_cast<bool>(tree.getProperty("batchVars", false));
+                prefs.tailPadding = static_cast<bool>(tree.getProperty("batchTail", false));
+                prefs.codecPreview = static_cast<bool>(tree.getProperty("batchCodec", false));
+                prefs.exportJson = static_cast<bool>(tree.getProperty("batchJson", false));
+                setBatchExportPrefs(prefs);
+            }
+            {
+                mixSnapshotBank.clear();
+                const auto snapTree = tree.getChildWithName("MixSnapshotBank");
+                if (snapTree.isValid())
+                {
+                    for (int i = 0; i < snapTree.getNumChildren(); ++i)
+                    {
+                        const auto slotTree = snapTree.getChild(i);
+                        if (!slotTree.hasType("Slot"))
+                            continue;
+                        const int sIdx = static_cast<int>(slotTree.getProperty("idx", -1));
+                        if (sIdx < 0 || sIdx >= static_cast<int>(aiautopan::MixSnapshotBank::kNumSlots))
+                            continue;
+                        std::vector<aiautopan::SharedTrackDirective> dirs;
+                        for (int j = 0; j < slotTree.getNumChildren(); ++j)
+                        {
+                            const auto dTree = slotTree.getChild(j);
+                            if (!dTree.hasType("Dir"))
+                                continue;
+                            aiautopan::SharedTrackDirective d;
+                            d.targetInstanceId = static_cast<uint64_t>(static_cast<juce::int64>(dTree.getProperty("id", 0)));
+                            d.assignedPan = static_cast<float>(dTree.getProperty("pan", 0.0));
+                            d.assignedGainDb = static_cast<float>(dTree.getProperty("gain", 0.0));
+                            d.widthAmount = static_cast<float>(dTree.getProperty("width", 50.0));
+                            d.depthAmount = static_cast<float>(dTree.getProperty("depth", 40.0));
+                            d.assignedCompThreshDb = static_cast<float>(dTree.getProperty("thresh", -16.0));
+                            d.assignedCompRatio = static_cast<float>(dTree.getProperty("ratio", 2.6));
+                            for (int b = 0; b < 6; ++b)
+                                d.assignedEq6Db[b] = static_cast<float>(dTree.getProperty("eq" + juce::String(b), 0.0));
+                            dirs.push_back(d);
+                        }
+                        mixSnapshotBank.saveSlot(static_cast<size_t>(sIdx),
+                                                 slotTree.getProperty("label", "").toString().toStdString(),
+                                                 std::move(dirs));
+                    }
+                }
+            }
             invalidLivePinState.store(false, std::memory_order_relaxed);
             const auto flagsText = tree.getProperty("liveTargetPins", 0).toString().trim().toStdString();
             int storedPins = 0;
@@ -8279,6 +9152,7 @@ void AIAutoPanAudioProcessor::setStateInformation(const void* data, int sizeInBy
                 validPinState = false;
             invalidLivePinState.store(!validPinState, std::memory_order_relaxed);
             apvts.replaceState(tree);
+            restoreMixPreferenceStoresFromTree(tree);
             restoreSolvedMixStateFromTree(tree);
             std::shared_ptr<SectionRenderSnapshot> snapshot;
             const auto baseTree = tree.getChildWithName("SectionRenderBase");
@@ -8976,6 +9850,12 @@ void AIAutoPanAudioProcessor::BatchRenderWorker::run()
 #endif
         auto res = aiautopan::OfflineBatchStemRenderer::renderStemsBatch(
             files, outFile, options, &proc.batchProgress01, &proc.batchCancelFlag);
+        if (res.success && options.exportJsonReport)
+        {
+            const auto jsonFile = outFile.getSiblingFile(outFile.getFileNameWithoutExtension() + "_qc.json");
+            const auto jsonText = aiautopan::buildBatchReportJson(res, files, outFile, options);
+            jsonFile.replaceWithText(jsonText);
+        }
         std::lock_guard<std::mutex> lk(proc.batchMutex);
         proc.lastBatchRenderResult = std::move(res);
     }
@@ -9134,6 +10014,442 @@ void AIAutoPanAudioProcessor::clearAllSolosAndMutes()
         cmd.mute = 0;
         sendRemoteTrackCommand(cmd);
     }
+}
+
+aiautopan::MixCorrectionPlan AIAutoPanAudioProcessor::getLiveMasterRefinePlan() const
+{
+    aiautopan::AudioFeatures feat;
+    {
+        const std::lock_guard<std::mutex> lock(uiMutex);
+        feat = latestUIState.features;
+    }
+    const auto targetEnum = static_cast<aiautopan::LoudnessTarget>(
+        static_cast<int>(apvts.getRawParameterValue("lufsTarget")->load()));
+    const float targetLufs = aiautopan::getLoudnessTargetLufs(targetEnum);
+    const float ceilingDbTp = aiautopan::getLoudnessTargetTruePeakDbTp(targetEnum);
+    return aiautopan::planLiveRefineFromMasterObservations(
+        feat.integratedLufs,
+        feat.maxTruePeakDbTp,
+        targetLufs,
+        ceilingDbTp,
+        feat.stereoCorrelation,
+        feat.band3Corr[0],
+        feat.band3Corr[2],
+        feat.bands24);
+}
+
+bool AIAutoPanAudioProcessor::applyLiveMasterRefinePlan(const aiautopan::MixCorrectionPlan& plan)
+{
+    if (!plan.needed)
+        return false;
+
+    const auto setClamped = [this](const char* paramId, float targetVal) {
+        if (auto* param = apvts.getParameter(paramId))
+        {
+            const auto range = apvts.getParameterRange(paramId);
+            const float next = std::clamp(targetVal, range.start, range.end);
+            param->beginChangeGesture();
+            param->setValueNotifyingHost(param->convertTo0to1(next));
+            param->endChangeGesture();
+        }
+    };
+
+    if (plan.widthScale < 0.999f)
+        if (auto* p = apvts.getRawParameterValue("widthAmount"))
+            setClamped("widthAmount", p->load() * plan.widthScale);
+    if (plan.bassMonoMinHz > 0.0f)
+        if (auto* p = apvts.getRawParameterValue("bassMonoFreq"))
+            setClamped("bassMonoFreq", std::max(p->load(), plan.bassMonoMinHz));
+    if (plan.lowMudTrimDb < -0.05f)
+        if (auto* p = apvts.getRawParameterValue("unmaskAmount"))
+            setClamped("unmaskAmount", p->load() + (-plan.lowMudTrimDb) * 8.0f);
+    if (plan.upperMidTrimDb < -0.05f)
+        if (auto* p = apvts.getRawParameterValue("deHarshAmount"))
+            setClamped("deHarshAmount", p->load() + (-plan.upperMidTrimDb) * 10.0f);
+
+    return true;
+}
+
+aiautopan::ParsedMixDirective AIAutoPanAudioProcessor::applyNaturalLanguageMixPrompt(const juce::String& prompt)
+{
+    const auto parsed = nlMixSession.applyTurn(prompt.toStdString());
+    if (!parsed.matchedAny)
+        return parsed;
+
+    {
+        const std::lock_guard<std::mutex> lock(nlPromptHistoryMutex);
+        auto readRaw = [this](const char* id) -> float {
+            if (auto* v = apvts.getRawParameterValue(id))
+                return v->load(std::memory_order_relaxed);
+            return 0.0f;
+        };
+        lastNlPromptUndo.valid = true;
+        lastNlPromptUndo.mixIntent = static_cast<int>(std::llround(readRaw("mixIntent")));
+        lastNlPromptUndo.unmask = readRaw("unmaskAmount");
+        lastNlPromptUndo.deHarsh = readRaw("deHarshAmount");
+        lastNlPromptUndo.saturation = readRaw("saturationAmount");
+        lastNlPromptUndo.width = readRaw("widthAmount");
+        lastNlPromptUndo.vocalForward = readRaw("vocalForwardDb");
+        lastNlPromptUndo.lowEndWeight = readRaw("lowEndWeightDb");
+        lastNlPromptUndo.studioFlavor = static_cast<int>(std::llround(readRaw("studioFlavor")));
+
+        const auto trimmed = prompt.trim();
+        if (trimmed.isNotEmpty())
+        {
+            recentNlPrompts.erase(std::remove(recentNlPrompts.begin(), recentNlPrompts.end(), trimmed), recentNlPrompts.end());
+            recentNlPrompts.insert(recentNlPrompts.begin(), trimmed);
+            if (recentNlPrompts.size() > 5)
+                recentNlPrompts.resize(5);
+        }
+    }
+
+    const auto nudgeParam = [this](const char* paramId, float deltaPct) {
+        if (auto* param = apvts.getParameter(paramId))
+        {
+            const float cur = param->convertFrom0to1(param->getValue());
+            const auto range = apvts.getParameterRange(paramId);
+            const float next = std::clamp(cur + deltaPct, range.start, range.end);
+            param->beginChangeGesture();
+            param->setValueNotifyingHost(param->convertTo0to1(next));
+            param->endChangeGesture();
+        }
+    };
+
+    if (parsed.mixIntentOverride >= 0)
+    {
+        if (auto* intentParam = apvts.getParameter("mixIntent"))
+        {
+            intentParam->beginChangeGesture();
+            intentParam->setValueNotifyingHost(intentParam->convertTo0to1(static_cast<float>(parsed.mixIntentOverride)));
+            intentParam->endChangeGesture();
+        }
+    }
+    if (std::abs(parsed.unmaskDelta) > 1e-4f)
+        nudgeParam("unmaskAmount", parsed.unmaskDelta * 100.0f);
+    if (std::abs(parsed.deHarshDelta) > 1e-4f)
+        nudgeParam("deHarshAmount", parsed.deHarshDelta * 100.0f);
+    if (std::abs(parsed.saturationDelta) > 1e-4f)
+        nudgeParam("saturationAmount", parsed.saturationDelta * 100.0f);
+    if (std::abs(parsed.widthDelta) > 1e-4f)
+        nudgeParam("widthAmount", parsed.widthDelta * 100.0f);
+    if (std::abs(parsed.vocalForwardDeltaDb) > 1e-4f)
+        nudgeParam("vocalForwardDb", parsed.vocalForwardDeltaDb);
+    if (std::abs(parsed.lowEndWeightDeltaDb) > 1e-4f)
+        nudgeParam("lowEndWeightDb", parsed.lowEndWeightDeltaDb);
+    if (parsed.analogConsoleHint || parsed.cleanModernHint)
+    {
+        if (auto* flavorParam = apvts.getParameter("studioFlavor"))
+        {
+            const float targetFlavor = parsed.analogConsoleHint ? 2.0f : 4.0f; // Neve 1073 vs Clean Modern
+            flavorParam->beginChangeGesture();
+            flavorParam->setValueNotifyingHost(flavorParam->convertTo0to1(targetFlavor));
+            flavorParam->endChangeGesture();
+        }
+    }
+    if (parsed.hasFocusRole && (std::abs(parsed.focusGainDeltaDb) > 0.05f || std::abs(parsed.focusWidthDelta) > 0.02f))
+    {
+        const auto curGenre = static_cast<aiautopan::GenreProfile>(
+            std::clamp(static_cast<int>(apvts.getRawParameterValue("genreProfile")->load()),
+                       0, aiautopan::PersonalMixTasteStore::kGenreCount - 1));
+        const float widthRatio = std::clamp(1.0f + parsed.focusWidthDelta, 0.70f, 1.30f);
+        for (int pass = 0; pass < 2; ++pass)
+            personalMixTaste.recordRoleOverride(curGenre, parsed.focusRole, parsed.focusGainDeltaDb, widthRatio, 0.0f);
+    }
+
+    return parsed;
+}
+
+int AIAutoPanAudioProcessor::applyMaskingTemplatePreset(aiautopan::MaskingTemplatePreset preset)
+{
+    std::vector<aiautopan::MixTrackSnapshot> tracks;
+    {
+        const std::lock_guard<std::mutex> lock(uiMutex);
+        tracks = latestUIState.allTracks;
+    }
+    const auto rules = aiautopan::generateMaskingTemplateRules(preset, tracks);
+    int added = 0;
+    for (const auto& rule : rules)
+    {
+        if (setTrackMaskingRule(rule))
+            ++added;
+    }
+    return added;
+}
+
+bool AIAutoPanAudioProcessor::morphReferenceBankAB(float blendB01)
+{
+    const auto& bankA = refBankSlots[0];
+    const auto& bankB = refBankSlots[1];
+    if (!bankA || !bankA->valid || !bankB || !bankB->valid)
+        return false;
+    const float t = std::isfinite(blendB01) ? std::clamp(blendB01, 0.0f, 1.0f) : 0.5f;
+    atomicRefMorphB01.store(t, std::memory_order_relaxed);
+    const auto morphed = aiautopan::ReferenceProfile::blendProfiles(bankA->profile, bankB->profile, t);
+    if (!morphed.valid)
+        return false;
+    mixBus.publishReferenceTarget(morphed.fileName, morphed.bandEnergies, morphed.avgStereoWidth, true,
+                                  morphed.estimatedLufs, morphed.estimatedPlr, morphed.bands24);
+    return true;
+}
+
+bool AIAutoPanAudioProcessor::saveMixSnapshotSlot(int slotIdx)
+{
+    if (slotIdx < 0 || slotIdx >= static_cast<int>(aiautopan::MixSnapshotBank::kNumSlots))
+        return false;
+    std::vector<aiautopan::SharedTrackDirective> dirs;
+    {
+        const std::lock_guard<std::mutex> lock(uiMutex);
+        dirs = pendingWholeSongDirectives;
+    }
+    if (dirs.empty())
+        return false;
+    return mixSnapshotBank.saveSlot(static_cast<size_t>(slotIdx), {}, std::move(dirs));
+}
+
+bool AIAutoPanAudioProcessor::recallMixSnapshotSlot(int slotIdx)
+{
+    if (slotIdx < 0 || slotIdx >= static_cast<int>(aiautopan::MixSnapshotBank::kNumSlots))
+        return false;
+    const auto* slot = mixSnapshotBank.recallSlot(static_cast<size_t>(slotIdx));
+    if (slot == nullptr || slot->directives.empty())
+        return false;
+    return mixBus.publishPerTrackDirectives(slot->directives, false);
+}
+
+bool AIAutoPanAudioProcessor::getMixSnapshotSlotPopulated(int slotIdx) const noexcept
+{
+    return slotIdx >= 0 && mixSnapshotBank.hasSlot(static_cast<size_t>(slotIdx));
+}
+
+juce::String AIAutoPanAudioProcessor::getMixSnapshotSlotLabel(int slotIdx) const
+{
+    if (slotIdx < 0)
+        return {};
+    const auto* slot = mixSnapshotBank.getSlot(static_cast<size_t>(slotIdx));
+    return slot != nullptr ? juce::String(slot->label) : juce::String();
+}
+
+bool AIAutoPanAudioProcessor::renameMixSnapshotSlot(int slotIdx, const juce::String& newLabel)
+{
+    if (slotIdx < 0)
+        return false;
+    const auto* slot = mixSnapshotBank.getSlot(static_cast<size_t>(slotIdx));
+    if (slot == nullptr)
+        return false;
+    auto dirs = slot->directives;
+    return mixSnapshotBank.saveSlot(static_cast<size_t>(slotIdx), newLabel.trim().toStdString(), std::move(dirs));
+}
+
+juce::String AIAutoPanAudioProcessor::getMixSnapshotDiffSummary(int slotIdx) const
+{
+    if (slotIdx < 0)
+        return {};
+    const auto* targetSlot = mixSnapshotBank.getSlot(static_cast<size_t>(slotIdx));
+    if (targetSlot == nullptr || targetSlot->directives.empty())
+        return {};
+    const int activeIdx = mixSnapshotBank.getActiveSlot();
+    const auto* activeSlot = (activeIdx >= 0 && activeIdx != slotIdx)
+        ? mixSnapshotBank.getSlot(static_cast<size_t>(activeIdx))
+        : nullptr;
+    if (activeSlot == nullptr || activeSlot->directives.empty())
+        return juce::String(static_cast<int>(targetSlot->directives.size())) + " trk";
+
+    double sumGainDiff = 0.0;
+    double sumWidthDiff = 0.0;
+    int matched = 0;
+    for (const auto& d : targetSlot->directives)
+    {
+        for (const auto& a : activeSlot->directives)
+        {
+            if (d.targetInstanceId == a.targetInstanceId)
+            {
+                sumGainDiff += (d.assignedGainDb - a.assignedGainDb);
+                sumWidthDiff += (d.widthAmount - a.widthAmount);
+                ++matched;
+                break;
+            }
+        }
+    }
+    if (matched == 0)
+        return juce::String(static_cast<int>(targetSlot->directives.size())) + " trk";
+    const double avgGain = sumGainDiff / static_cast<double>(matched);
+    const double avgWidth = sumWidthDiff / static_cast<double>(matched);
+    return juce::String(matched) + " trk, "
+         + (avgGain >= 0.0 ? "+" : "") + juce::String(avgGain, 1) + "dB, "
+         + (avgWidth >= 0.0 ? "+" : "") + juce::String(avgWidth, 0) + "%W";
+}
+
+bool AIAutoPanAudioProcessor::toggleSurgicalBandExclusion(int bandIdx)
+{
+    if (bandIdx < 0 || bandIdx >= aiautopan::kNumBands24)
+        return false;
+    const size_t idx = static_cast<size_t>(bandIdx);
+    surgicalExcludedBands[idx] = !surgicalExcludedBands[idx];
+    panProcessor.setSurgicalExcludedBands24(surgicalExcludedBands);
+    return surgicalExcludedBands[idx];
+}
+
+void AIAutoPanAudioProcessor::clearSurgicalBandExclusions()
+{
+    surgicalExcludedBands.fill(false);
+    panProcessor.setSurgicalExcludedBands24(surgicalExcludedBands);
+}
+
+void AIAutoPanAudioProcessor::protectVocalPresenceBands24()
+{
+    for (size_t b = 0; b < aiautopan::kNumBands24; ++b)
+    {
+        const float hz = aiautopan::kBand24CenterHz[b];
+        if (hz >= 2400.0f && hz <= 4100.0f)
+            surgicalExcludedBands[b] = true;
+    }
+    panProcessor.setSurgicalExcludedBands24(surgicalExcludedBands);
+}
+
+std::array<bool, aiautopan::kNumBands24> AIAutoPanAudioProcessor::getSurgicalBandExclusions() const noexcept
+{
+    return surgicalExcludedBands;
+}
+
+aiautopan::SectionProblemSpotRefinement AIAutoPanAudioProcessor::applyProblemSpotSectionRefinement(aiautopan::MixSection section)
+{
+    const auto spots = getProblemSpots();
+    const auto ref = aiautopan::refineSectionTargetsFromProblemSpots(section, spots);
+    if (ref.extraDeHarshDb < -0.1f)
+    {
+        if (auto* p = apvts.getParameter("deHarshAmount"))
+        {
+            const float cur = p->convertFrom0to1(p->getValue());
+            const float next = std::clamp(cur + (-ref.extraDeHarshDb) * 8.0f, 0.0f, 100.0f);
+            p->beginChangeGesture();
+            p->setValueNotifyingHost(p->convertTo0to1(next));
+            p->endChangeGesture();
+        }
+    }
+    if (ref.widthCapScale < 0.99f)
+    {
+        if (auto* p = apvts.getParameter("widthAmount"))
+        {
+            const float cur = p->convertFrom0to1(p->getValue());
+            const float next = std::clamp(cur * ref.widthCapScale, 0.0f, 200.0f);
+            p->beginChangeGesture();
+            p->setValueNotifyingHost(p->convertTo0to1(next));
+            p->endChangeGesture();
+        }
+    }
+    return ref;
+}
+
+bool AIAutoPanAudioProcessor::canUndoLastNaturalLanguagePrompt() const noexcept
+{
+    const std::lock_guard<std::mutex> lock(nlPromptHistoryMutex);
+    return lastNlPromptUndo.valid;
+}
+
+bool AIAutoPanAudioProcessor::undoLastNaturalLanguagePrompt()
+{
+    NlPromptUndoState snap;
+    {
+        const std::lock_guard<std::mutex> lock(nlPromptHistoryMutex);
+        if (!lastNlPromptUndo.valid)
+            return false;
+        snap = lastNlPromptUndo;
+        lastNlPromptUndo.valid = false;
+    }
+    const auto restoreParam = [this](const char* paramId, float value) {
+        if (auto* param = apvts.getParameter(paramId))
+        {
+            const auto range = apvts.getParameterRange(paramId);
+            param->beginChangeGesture();
+            param->setValueNotifyingHost(param->convertTo0to1(std::clamp(value, range.start, range.end)));
+            param->endChangeGesture();
+        }
+    };
+    restoreParam("mixIntent", static_cast<float>(snap.mixIntent));
+    restoreParam("unmaskAmount", snap.unmask);
+    restoreParam("deHarshAmount", snap.deHarsh);
+    restoreParam("saturationAmount", snap.saturation);
+    restoreParam("widthAmount", snap.width);
+    restoreParam("vocalForwardDb", snap.vocalForward);
+    restoreParam("lowEndWeightDb", snap.lowEndWeight);
+    restoreParam("studioFlavor", static_cast<float>(snap.studioFlavor));
+    return true;
+}
+
+std::vector<juce::String> AIAutoPanAudioProcessor::getRecentNaturalLanguagePrompts() const
+{
+    const std::lock_guard<std::mutex> lock(nlPromptHistoryMutex);
+    return recentNlPrompts;
+}
+
+void AIAutoPanAudioProcessor::setKeyTempoOverride(bool pinned, float bpm, int keyRoot)
+{
+    keyTempoPinned.store(pinned, std::memory_order_relaxed);
+    pinnedBpm.store(std::isfinite(bpm) ? std::clamp(bpm, 0.0f, 240.0f) : 0.0f, std::memory_order_relaxed);
+    pinnedKeyRoot.store((keyRoot >= -1 && keyRoot < 12) ? keyRoot : -1, std::memory_order_relaxed);
+}
+
+void AIAutoPanAudioProcessor::setCustomNeuralStemModelPath(const juce::String& path)
+{
+    const std::lock_guard<std::mutex> lock(customOnnxMutex);
+    customNeuralStemModelPath = path;
+}
+
+void AIAutoPanAudioProcessor::setBatchExportPrefs(const BatchExportPrefs& prefs)
+{
+    const std::lock_guard<std::mutex> lock(customOnnxMutex);
+    batchExportPrefs = prefs;
+}
+
+AIAutoPanAudioProcessor::BatchExportPrefs AIAutoPanAudioProcessor::getBatchExportPrefs() const
+{
+    const std::lock_guard<std::mutex> lock(customOnnxMutex);
+    return batchExportPrefs;
+}
+
+juce::String AIAutoPanAudioProcessor::getCustomNeuralStemModelPath() const
+{
+    const std::lock_guard<std::mutex> lock(customOnnxMutex);
+    return customNeuralStemModelPath;
+}
+
+bool AIAutoPanAudioProcessor::setCustomOnnxModels(const juce::String& roleClassifierPath, const juce::String& mixRegressorPath)
+{
+    bool ok = true;
+    {
+        const std::lock_guard<std::mutex> lock(customOnnxMutex);
+        customRoleClassifierModelPath = roleClassifierPath;
+        customMixRegressorModelPath = mixRegressorPath;
+    }
+    if (roleClassifierPath.isNotEmpty())
+    {
+        const juce::File f(roleClassifierPath);
+        if (f.existsAsFile())
+            ok &= onnxRoleClassifier.loadModel(f.getFullPathName().toStdString());
+        else
+            ok = false;
+    }
+    if (mixRegressorPath.isNotEmpty())
+    {
+        const juce::File f(mixRegressorPath);
+        if (f.existsAsFile())
+            ok &= onnxMixRegressor.loadModel(f.getFullPathName().toStdString());
+        else
+            ok = false;
+    }
+    return ok;
+}
+
+juce::String AIAutoPanAudioProcessor::getCustomRoleClassifierModelPath() const
+{
+    const std::lock_guard<std::mutex> lock(customOnnxMutex);
+    return customRoleClassifierModelPath;
+}
+
+juce::String AIAutoPanAudioProcessor::getCustomMixRegressorModelPath() const
+{
+    const std::lock_guard<std::mutex> lock(customOnnxMutex);
+    return customMixRegressorModelPath;
 }
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()

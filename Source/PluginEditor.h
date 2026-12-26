@@ -30,6 +30,16 @@ public:
 
     juce::Font getTextButtonFont(juce::TextButton&, int buttonHeight) override;
     juce::Font getComboBoxFont(juce::ComboBox&) override;
+
+    void drawComboBox(juce::Graphics& g, int width, int height, bool isButtonDown,
+                      int buttonX, int buttonY, int buttonW, int buttonH,
+                      juce::ComboBox& box) override;
+
+    void drawPopupMenuItem(juce::Graphics& g, const juce::Rectangle<int>& area,
+                           bool isSeparator, bool isActive, bool isHighlighted,
+                           bool isTicked, bool hasSubMenu,
+                           const juce::String& text, const juce::String& shortcutKeyText,
+                           const juce::Drawable* icon, const juce::Colour* textColour) override;
 };
 
 // A combo box that can tell a person's choice (menu pick, arrow keys, wheel) from a value pushed in by
@@ -145,6 +155,8 @@ private:
     uint64_t inspectedTrackId = 0;
     uint64_t draggingTrackId = 0;
     bool draggingManualPan = false;
+    juce::String cachedPeerMismatchWarning;
+    juce::uint32 lastPeerMismatchCheckMs = 0;
 };
 
 class AIAutoPanAudioProcessorEditor : public juce::AudioProcessorEditor,
@@ -236,6 +248,8 @@ private:
     StudioLookAndFeel studioLnf;
     juce::TooltipWindow tooltipWindow { this, 700 };
     std::unique_ptr<juce::FileChooser> fileChooser;
+    juce::File pendingBatchCodecAuditionFile;
+    juce::Rectangle<int> standaloneKeyTempoRect;
     std::unique_ptr<juce::AlertWindow> comparisonNotesWindow;
     std::unique_ptr<juce::AlertWindow> comparisonRangeWindow;
     std::unique_ptr<juce::AlertWindow> sectionTimelineWindow;
@@ -293,6 +307,11 @@ private:
     bool samplePeakGuardInvalidReported = false;
     bool invalidLivePinStateReported = false;
     juce::ToggleButton deltaButton { "Delta" };
+    juce::TextButton verifyRenderQuickBtn { "Verify" };
+    juce::TextButton compareRenderQuickBtn { "Compare" };
+    juce::TextButton revertProposalQuickBtn { "Revert" };
+    juce::TextButton aiPromptQuickBtn { "AI Prompt" };
+    juce::TextButton refineMasterQuickBtn { "Refine" };
     juce::TextButton autoMixAbButton { "Post AutoMix" };
     juce::TextButton autoMixPreferenceButton { "Prefer Post" };
     int ratedAutoMixAbState = -1;
@@ -306,6 +325,7 @@ private:
     juce::ComboBox lufsTargetBox;
     juce::ComboBox limiterCharBox;
     juce::TextButton autoFixButton { "Fix My Mix" };
+    mutable std::array<float, 5> stemGroupPeaks {};
 
     // Center interactive 3D soundstage radar
     StereoRadarComponent radar;
@@ -538,6 +558,7 @@ private:
         void paint(juce::Graphics& g) override;
         void resized() override;
         void visibilityChanged() override;
+        void openMaskingRulesEditor();
 
     private:
 #if defined(AIAUTOPAN_TEST_ACCESS)
@@ -567,10 +588,13 @@ private:
         juce::TextButton keepEditingButton { "Keep Editing" };
         juce::TextButton extendAnalysisButton { "Extend Analysis..." };
         juce::TextButton previewMasterButton { "Preview Master..." };
+        juce::TextButton auditionFullButton { "Audition Mix" };
         juce::TextButton editSectionButton { "Edit Sections..." };
         juce::TextButton trackProfileButton { "Track Profile..." };
         juce::TextButton trackStrengthButton { "Strength..." };
+        juce::TextButton maskingRulesButton { "Masking Rules..." };
         std::unique_ptr<juce::AlertWindow> sectionEditor;
+        std::unique_ptr<juce::AlertWindow> maskingRulesEditor;
         bool showFullReport = false;
     };
     MixReviewOverlay mixReviewOverlay;
@@ -624,6 +648,9 @@ private:
         juce::TextButton undoBtn { "Undo" };
         juce::TextButton redoBtn { "Redo" };
         juce::TextButton closeBtn { "Close Mixer" };
+        std::array<juce::TextButton, 4> groupDownBtns;
+        std::array<juce::TextButton, 4> groupUpBtns;
+        void nudgeStemGroupGain(aiautopan::StemGroup group, float deltaDb);
     };
     RemoteMixerOverlay remoteMixerOverlay;
 

@@ -16,6 +16,7 @@ struct CodecAuditionData
     double sampleRate = 0.0;
     juce::String fileName;
     bool truncated = false;
+    bool resampled = false;
 };
 
 struct CodecAuditionResult
@@ -25,8 +26,53 @@ struct CodecAuditionResult
     bool cancelled = false;
 };
 
+inline juce::AudioBuffer<float> resampleStereoBuffer(const juce::AudioBuffer<float>& src,
+                                                     double srcRate,
+                                                     double dstRate)
+{
+    const int srcSamples = src.getNumSamples();
+    if (srcSamples <= 0 || !std::isfinite(srcRate) || !std::isfinite(dstRate) || srcRate <= 0.0 || dstRate <= 0.0)
+        return {};
+    const double ratio = srcRate / dstRate;
+    const int dstSamples = std::max(1, static_cast<int>(std::llround(static_cast<double>(srcSamples) * dstRate / srcRate)));
+    juce::AudioBuffer<float> dst(2, dstSamples);
+    dst.clear();
+    constexpr int kPad = 16;
+    std::vector<float> padded(static_cast<size_t>(srcSamples + kPad), 0.0f);
+    for (int ch = 0; ch < 2; ++ch)
+    {
+        const float* inPtr = src.getReadPointer(std::min(ch, src.getNumChannels() - 1));
+        std::copy(inPtr, inPtr + srcSamples, padded.begin());
+        std::fill(padded.begin() + srcSamples, padded.end(), 0.0f);
+
+        juce::LagrangeInterpolator interp;
+        interp.reset();
+        float* outPtr = dst.getWritePointer(ch);
+        int inPos = 0;
+        int outPos = 0;
+        while (outPos < dstSamples && inPos < srcSamples)
+        {
+            const int availIn = (srcSamples + kPad - 4) - inPos;
+            if (availIn <= 0)
+                break;
+            const int maxOutForAvail = std::max(1, static_cast<int>(std::floor(static_cast<double>(availIn) / ratio)));
+            const int chunkOut = std::min({ 4096, dstSamples - outPos, maxOutForAvail });
+            const int used = interp.process(ratio, padded.data() + inPos, outPtr + outPos, chunkOut);
+            outPos += chunkOut;
+            inPos += std::max(0, used);
+            if (used <= 0 && inPos >= srcSamples - 1)
+                break;
+        }
+        for (int i = 0; i < dstSamples; ++i)
+            if (!std::isfinite(outPtr[i]))
+                outPtr[i] = 0.0f;
+    }
+    return dst;
+}
+
 inline CodecAuditionResult prepareCodecAudition(const juce::File& file,
-                                               const std::atomic<bool>* cancel = nullptr)
+                                               const std::atomic<bool>* cancel = nullptr,
+                                               double targetSampleRate = 0.0)
 {
     auto cancelled = [cancel] { return cancel != nullptr && cancel->load(std::memory_order_relaxed); };
     if (cancelled())
@@ -94,12 +140,140 @@ inline CodecAuditionResult prepareCodecAudition(const juce::File& file,
                     return { {}, "The decoded Vorbis preview contains non-finite samples.", false };
         if (cancelled())
             return { {}, {}, true };
+
+        if (std::isfinite(targetSampleRate) && targetSampleRate >= 8000.0 && targetSampleRate <= 192000.0
+            && std::abs(targetSampleRate - data->sampleRate) > 0.5)
+        {
+            auto resampledOrig = resampleStereoBuffer(data->original, data->sampleRate, targetSampleRate);
+            if (cancelled())
+                return { {}, {}, true };
+            auto resampledEnc = resampleStereoBuffer(data->encoded, data->sampleRate, targetSampleRate);
+            if (cancelled())
+                return { {}, {}, true };
+            if (resampledOrig.getNumSamples() > 0 && resampledOrig.getNumSamples() == resampledEnc.getNumSamples())
+            {
+                data->original = std::move(resampledOrig);
+                data->encoded = std::move(resampledEnc);
+                data->sampleRate = targetSampleRate;
+                data->resampled = true;
+            }
+        }
         return { std::move(data), {}, false };
     }
     catch (const std::bad_alloc&)
     {
         return { {}, "Not enough memory to prepare the codec preview.", false };
     }
+}
+
+struct StreamingPlatformResult
+{
+    const char* platformName = "";
+    float targetLufs = -14.0f;
+    float maxCeilingDbTp = -1.0f;
+    float normalizationGainDb = 0.0f; // Negative = turned down by platform
+    float postNormPeakDbTp = -1.0f;
+    bool codecClipRisk = false;       // True if AAC/Opus overshoot risks clipping
+};
+
+struct StreamingPlatformAudit
+{
+    StreamingPlatformResult spotify;
+    StreamingPlatformResult appleSoundCheck;
+    StreamingPlatformResult youtube;
+    StreamingPlatformResult clubPa;
+    bool anyClipRisk = false;
+};
+
+// Pre-release streaming normalization & lossy-codec inter-sample peak audit
+inline StreamingPlatformAudit auditStreamingTargets(float integratedLufs,
+                                                    float maxTruePeakDbTp,
+                                                    float dynamicRangePlr) noexcept
+{
+    StreamingPlatformAudit audit;
+    const float lufs = std::isfinite(integratedLufs) ? integratedLufs : -14.0f;
+    const float tp = std::isfinite(maxTruePeakDbTp) ? maxTruePeakDbTp : -1.0f;
+    const float plr = std::isfinite(dynamicRangePlr) ? dynamicRangePlr : 8.0f;
+    const float aacCodecOvershootDb = (plr < 7.5f) ? 0.55f : 0.30f;
+
+    auto evalPlatform = [&](const char* name, float tgtLufs, float ceilTp, bool allowUp) {
+        StreamingPlatformResult r;
+        r.platformName = name;
+        r.targetLufs = tgtLufs;
+        r.maxCeilingDbTp = ceilTp;
+        float delta = tgtLufs - lufs;
+        if (!allowUp && delta > 0.0f)
+            delta = 0.0f; // Spotify/YouTube default normalization turns down loud masters without boosting quiet ones
+        r.normalizationGainDb = delta;
+        r.postNormPeakDbTp = tp + delta + aacCodecOvershootDb;
+        r.codecClipRisk = (r.postNormPeakDbTp > ceilTp);
+        return r;
+    };
+
+    audit.spotify = evalPlatform("Spotify", -14.0f, -1.0f, false);
+    audit.appleSoundCheck = evalPlatform("Apple Sound Check", -16.0f, -1.0f, true);
+    audit.youtube = evalPlatform("YouTube", -14.0f, -1.0f, false);
+    audit.clubPa = evalPlatform("Club PA", -7.0f, -0.8f, true);
+    audit.anyClipRisk = audit.spotify.codecClipRisk || audit.appleSoundCheck.codecClipRisk
+                     || audit.youtube.codecClipRisk || audit.clubPa.codecClipRisk;
+    return audit;
+}
+
+struct MixTranslationReport
+{
+    int clubScore = 100;
+    int carScore = 100;
+    int phoneScore = 100;
+    int headphoneScore = 100;
+    int overallScore = 100;
+    std::vector<std::string> warnings;
+};
+
+// Multi-system Mix Translation Score across Club PA, Car Stereo, Phone Speaker, and Studio Headphones
+inline MixTranslationReport computeMixTranslationReport(float integratedLufs,
+                                                        float lowBandShare,
+                                                        float midUpperBassShare,
+                                                        float monoFoldLossDb,
+                                                        float stereoCorrelation)
+{
+    MixTranslationReport rep;
+    const float lufs = std::isfinite(integratedLufs) ? integratedLufs : -14.0f;
+    const float low = std::isfinite(lowBandShare) ? std::clamp(lowBandShare, 0.0f, 1.0f) : 0.25f;
+    const float upBass = std::isfinite(midUpperBassShare) ? std::clamp(midUpperBassShare, 0.0f, 1.0f) : 0.15f;
+    const float monoLoss = std::isfinite(monoFoldLossDb) ? monoFoldLossDb : 0.0f;
+    const float corr = std::isfinite(stereoCorrelation) ? std::clamp(stereoCorrelation, -1.0f, 1.0f) : 0.8f;
+
+    if (monoLoss < -2.5f)
+    {
+        rep.clubScore -= 30;
+        rep.phoneScore -= 25;
+        rep.warnings.push_back("Mono fold-down loss exceeds 2.5 dB (Club PA & Phone mono risk).");
+    }
+    if (low > 0.22f && upBass < 0.08f)
+    {
+        rep.phoneScore -= 32;
+        rep.warnings.push_back("Sub-only bass lacks 100-250 Hz harmonics (may vanish on Phone speakers).");
+    }
+    if (low > 0.44f)
+    {
+        rep.carScore -= 20;
+        rep.warnings.push_back("Sub-bass share (>44%) may overload Car stereo subwoofers.");
+    }
+    if (corr < 0.20f)
+    {
+        rep.headphoneScore -= 22;
+        rep.clubScore -= 18;
+        rep.warnings.push_back("Low stereo correlation (<0.20) risks phase hollowing.");
+    }
+    if (lufs < -16.5f)
+        rep.clubScore -= 15;
+
+    rep.clubScore = std::clamp(rep.clubScore, 10, 100);
+    rep.carScore = std::clamp(rep.carScore, 10, 100);
+    rep.phoneScore = std::clamp(rep.phoneScore, 10, 100);
+    rep.headphoneScore = std::clamp(rep.headphoneScore, 10, 100);
+    rep.overallScore = (rep.clubScore + rep.carScore + rep.phoneScore + rep.headphoneScore) / 4;
+    return rep;
 }
 
 }

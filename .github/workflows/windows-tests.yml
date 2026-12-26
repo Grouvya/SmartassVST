@@ -31,7 +31,6 @@ jobs:
       - name: Run hosted VST3 test
         run: ctest --test-dir build-hosted -C Release -R HostedVst3Tests --output-on-failure
       - name: Validate VST3 with pluginval
-        continue-on-error: true
         shell: pwsh
         run: |
           Invoke-WebRequest -Uri https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_Windows.zip -OutFile pluginval.zip
